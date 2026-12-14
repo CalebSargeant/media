@@ -279,6 +279,9 @@ qbittorrent:
 radarr:
   enabled: false
   image: linuxserver/radarr:6.4.4
+  # /config is ReadWriteOnce: a rolling update's new pod cannot attach it while the old one holds it.
+  strategy:
+    type: Recreate
   postgres:
     existingSecret: ""
     passwordKey: password
@@ -345,6 +348,9 @@ sabnzbd:
 sonarr:
   enabled: false
   image: linuxserver/sonarr:4.0.20
+  # /config is ReadWriteOnce: a rolling update's new pod cannot attach it while the old one holds it.
+  strategy:
+    type: Recreate
   postgres:
     existingSecret: ""
     passwordKey: password
