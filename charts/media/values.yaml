@@ -102,10 +102,11 @@ bindery:
   enabled: false
   image: ghcr.io/vavallee/bindery:1.51.0
   imagePullPolicy: IfNotPresent
+  # Memory request: 14-day peak 27Mi (2026-12-14) + 25%.
   resources:
     requests:
       cpu: 10m
-      memory: 96Mi
+      memory: 40Mi
     limits:
       memory: 512Mi
   # Secret with the API key Bindery takes on its first start. After that the key
@@ -143,10 +144,11 @@ lidarr:
   enabled: false
   image: linuxserver/lidarr:3.1.6
   imagePullPolicy: IfNotPresent
+  # Memory request: 14-day peak 146Mi (2026-12-14) + 25%.
   resources:
     requests:
       cpu: 10m
-      memory: 320Mi
+      memory: 184Mi
     limits:
       memory: 1Gi
   persistence:
@@ -262,10 +264,11 @@ qbittorrent:
     type: NodePort
     # Fixed node port for the torrent listener; empty lets Kubernetes pick one.
     torrentingNodePort: null
+  # Memory request: 14-day peak 178Mi (2026-12-14) + 25%.
   resources:
     requests:
       cpu: 10m
-      memory: 256Mi
+      memory: 224Mi
     limits:
       memory: 512Mi
   persistence:
