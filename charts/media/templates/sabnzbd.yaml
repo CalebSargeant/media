@@ -39,6 +39,10 @@ spec:
   selector:
     matchLabels:
       app: sabnzbd
+  # The config volume is ReadWriteOnce, and on a node with no spare memory a rolling
+  # update's extra pod cannot even be scheduled while the old one holds its request.
+  strategy:
+    type: Recreate
   template:
     metadata:
       {{- include "media.podLabels" (dict "name" "sabnzbd" "app" $app) | nindent 6 }}
