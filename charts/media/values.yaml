@@ -563,6 +563,7 @@ spotifySync:
   lidarr: {}
   #  qualityProfile: {name: Lossless preferred, allowed: [High Quality Lossy, Lossless], cutoff: Lossless}
   #  rootFolders: [/music/caleb, /music/tracey, /music/shared]
+  #  metadataProfile: {name: Standard, primaryTypes: [Album, EP]}
   #  delayProfile: [{protocol: usenet, delay: 0}, {protocol: torrent, delay: 30}]
   #  indexerPriority: {NZBHydra2: 5}
   #  downloadClients: [SABnzbd, qBittorrent]

@@ -22,6 +22,7 @@ run daily.
 
 LIDARR_SETTINGS (JSON) holds Lidarr's own settings, applied at the start of each
 run: a qualityProfile {name, allowed, cutoff} made the default of every rootFolder,
+a metadataProfile {name, primaryTypes} limiting which release types are listed,
 the default delayProfile [{protocol, delay}] in order of preference, indexer
 priorities by name, and the download clients and connections that must exist
 (they hold keys, so they are checked, not created).
@@ -421,6 +422,12 @@ def apply_settings(cfg):
             pid = cur["id"]
             if (cur["items"], cur["cutoff"], cur["upgradeAllowed"]) != (body["items"], body["cutoff"], True):
                 lidarr("PUT", f"qualityprofile/{pid}", body)
+    mp = cfg.get("metadataProfile")
+    if mp:
+        cur = next(x for x in lidarr("GET", "metadataprofile") if x["name"] == mp["name"])
+        types = [dict(t, allowed=t["albumType"]["name"] in mp["primaryTypes"]) for t in cur["primaryAlbumTypes"]]
+        if types != cur["primaryAlbumTypes"]:
+            lidarr("PUT", f"metadataprofile/{cur['id']}", dict(cur, primaryAlbumTypes=types))
     folders = lidarr("GET", "rootfolder")
     meta = folders[0]["defaultMetadataProfileId"] if folders else 1
     for path in cfg.get("rootFolders", []):
