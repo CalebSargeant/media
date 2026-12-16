@@ -138,6 +138,18 @@ spotweb:
       url: http://radarr.media.svc.cluster.local:7878
       existingSecret: radarr-api
 
+spotifySync:
+  enabled: true
+  existingSecret: spotify-sync
+  people:
+    - name: caleb
+      topN: 20
+    - name: partner
+      playlist: true
+  exports:
+    hostPath:
+      path: /mnt/spotify-exports
+
 streamingSync:
   enabled: true
   existingSecret: streaming-sync

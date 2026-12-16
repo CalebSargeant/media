@@ -1,0 +1,65 @@
+{{- $app := .Values.spotifySync -}}
+{{- if $app.enabled }}
+{{- $secret := required "spotifySync.existingSecret is required" $app.existingSecret }}
+{{- $exports := required "spotifySync.exports is required" $app.exports }}
+{{- if not $app.people }}{{ fail "spotifySync.people is required" }}{{ end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spotify-sync-script
+  namespace: {{ .Release.Namespace }}
+  {{- include "media.labels" (dict "app" $app) | nindent 2 }}
+data:
+  {{- toYaml (dict "spotify-sync.py" (.Files.Get "files/spotify-sync.py")) | nindent 2 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: spotify-sync
+  namespace: {{ .Release.Namespace }}
+  {{- include "media.labels" (dict "app" $app) | nindent 2 }}
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 1800
+      backoffLimit: 1
+      template:
+        spec:
+          automountServiceAccountToken: false
+          containers:
+            - command:
+                - python
+                - /app/spotify-sync.py
+              env:
+                {{- range list (list "DRY_RUN" $app.dryRun) (list "PEOPLE" (toJson $app.people)) (list "ROOT_FOLDER" $app.rootFolder) (list "TAG" $app.tag) (list "KEEP_TAG" $app.keepTag) (list "SLACK_CHANNEL" $app.slackChannel) (list "LIDARR_URL" $app.lidarrUrl) (list "PLEX_URL" $app.plexUrl) (list "PLEX_MUSIC_SECTION" $app.plexMusicSection) }}
+                {{- if index . 1 }}
+                - name: {{ index . 0 }}
+                  value: {{ index . 1 | quote }}
+                {{- end }}
+                {{- end }}
+              envFrom:
+                - secretRef:
+                    name: {{ $secret }}
+              image: {{ $app.image }}
+              name: spotify-sync
+              resources:
+                {{- toYaml $app.resources | nindent 16 }}
+              volumeMounts:
+                - mountPath: /app
+                  name: script
+                - mountPath: /exports
+                  name: exports
+                  readOnly: true
+          {{- include "media.placement" $app | nindent 10 }}
+          restartPolicy: Never
+          volumes:
+            - configMap:
+                name: spotify-sync-script
+              name: script
+            - name: exports
+              {{- toYaml $exports | nindent 14 }}
+  schedule: {{ $app.schedule | quote }}
+  successfulJobsHistoryLimit: 3
+{{- end }}

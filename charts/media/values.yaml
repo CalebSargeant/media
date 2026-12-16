@@ -449,3 +449,40 @@ streamingSync:
       memory: 64Mi
     limits:
       memory: 256Mi
+
+spotifySync:
+  enabled: false
+  image: python:3.12.16-slim
+  schedule: "30 5 * * *"
+  # Secret, loaded whole as env: LIDARR_API_KEY and, optionally, SLACK_BOT_TOKEN,
+  # PLEX_TOKEN and PLEX_TOKEN_<NAME> (a person's own token, so their playlist lands
+  # in their Plex account).
+  existingSecret: ""
+  # Each person's unzipped Spotify data export lives in <exports>/<name>. topN: how
+  # many of their most played artists to monitor fully (0 = none). playlist: keep a
+  # "<name> · Liked songs" playlist in Plex.
+  people: []
+  #  - name: caleb
+  #    topN: 20
+  #    playlist: false
+  # Volume source holding the exports, mounted read-only at /exports, e.g.
+  # hostPath: {path: /mnt/raid/spotify-exports}
+  exports: {}
+  # Each setting below is a string and becomes an env var when non-empty; empty
+  # ones use the script's default (dry run off only when "false", the first root
+  # folder, tags spotify and keep, the first Plex music library).
+  dryRun: "true"
+  rootFolder: ""
+  tag: ""
+  keepTag: ""
+  slackChannel: ""
+  # Default to the lidarr and plex Services in the `media` namespace.
+  lidarrUrl: ""
+  plexUrl: ""
+  plexMusicSection: ""
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
