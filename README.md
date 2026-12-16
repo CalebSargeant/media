@@ -50,7 +50,9 @@ data" (Account data) in Spotify's privacy settings, unzips the archive into
 `<exports>/<name>`, and exports again every few months. The job runs daily and is
 idempotent: it monitors each person's `topN` most played artists, the albums
 holding their liked songs, adds followed artists unmonitored and, with
-`playlist: true`, keeps a "<name> · Liked songs" playlist in Plex.
+`playlist: true`, keeps a "<name> · Liked songs" playlist in Plex. Each artist
+is tagged with the lowercased name of whoever brought it in; artists the job didn't
+add (no `spotify` tag) are never changed.
 
 `seedConfigMap` on radarr, sonarr and prowlarr names a ConfigMap holding a
 `config.xml`, copied into `/config` on every start. The exportarr metrics sidecar
