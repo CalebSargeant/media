@@ -12,8 +12,20 @@ into EXPORTS_DIR/<name>. From each export:
 - with playlist on, liked songs already in Plex go into a "<Name> · Liked songs"
   playlist. Songs not downloaded yet are added on a later run; nothing is removed.
 
-Artists tagged KEEP_TAG are never changed, and artists without TAG (added by
-hand) are left alone. The run is idempotent, so it can run daily.
+Every artist from a person's export also gets that person's name as a tag
+(caleb, tracey), so Lidarr shows whose it is. Artists tagged KEEP_TAG are never
+changed, and artists without TAG (added by hand, even with a person tag) are left
+alone. Any artist with a person tag lives in the Lidarr root folder named after
+that person (…/caleb), or in …/shared when several people have it, so each
+person's Plex library holds only their music. The run is idempotent, so it can
+run daily.
+
+LIDARR_SETTINGS (JSON) holds Lidarr's own settings, applied at the start of each
+run: a qualityProfile {name, allowed, cutoff} made the default of every rootFolder,
+a metadataProfile {name, primaryTypes} limiting which release types are listed,
+the default delayProfile [{protocol, delay}] in order of preference, indexer
+priorities by name, and the download clients and connections that must exist
+(they hold keys, so they are checked, not created).
 
 Run with --self-test to check the parsing and planning without network access.
 """
@@ -37,6 +49,7 @@ ROOT_FOLDER = os.environ.get("ROOT_FOLDER", "")
 TAG = os.environ.get("TAG") or "spotify"
 KEEP_TAG = os.environ.get("KEEP_TAG") or "keep"
 DRY_RUN = (os.environ.get("DRY_RUN") or "true").lower() != "false"
+LIDARR_SETTINGS = json.loads(os.environ.get("LIDARR_SETTINGS") or "{}")
 SLACK_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")
 SLACK_CHANNEL = os.environ.get("SLACK_CHANNEL", "")
 PLEX_URL = os.environ.get("PLEX_URL", "http://plex.media.svc.cluster.local:32400").rstrip("/")
@@ -166,6 +179,42 @@ def playlist_adds(liked, tracks, existing):
     return keys, missing
 
 
+def person_tags(keys_by_tag, mbid):
+    """Pure: {MusicBrainz id: {person tag id}} from {person tag id: {artist key}}."""
+    out = {}
+    for t, keys in keys_by_tag.items():
+        for k in keys:
+            if k in mbid:
+                out.setdefault(mbid[k], set()).add(t)
+    return out
+
+
+def tag_people(owners, artists):
+    """Pure: {person tag id: [artist id]} for Lidarr artists missing their person tag."""
+    out = {}
+    for a in artists:
+        for t in owners.get(a["foreignArtistId"], ()):
+            if t not in a.get("tags", []):
+                out.setdefault(t, []).append(a["id"])
+    return out
+
+
+def home(folders, people):
+    """Pure: the root folder path for an artist owned by these person names, or None."""
+    want = people[0] if len(people) == 1 else "shared" if people else None
+    return next((f["path"] for f in folders if os.path.basename(f["path"].rstrip("/")).lower() == want), None)
+
+
+def placement(artists, labels, folders):
+    """Pure: {root folder path: [artist id]} for person-tagged artists outside their home."""
+    moves = {}
+    for a in artists:
+        target = home(folders, sorted(labels[t] for t in a.get("tags", []) if t in labels))
+        if target and (a.get("rootFolderPath") or "").rstrip("/") != target.rstrip("/"):
+            moves.setdefault(target, []).append(a["id"])
+    return moves
+
+
 def tag_id_of(label, create):
     for t in lidarr("GET", "tag"):
         if t["label"].lower() == label.lower():
@@ -193,7 +242,7 @@ def lookup_mbids(names, artists):
     return found
 
 
-def apply_artists(add, tag, monitor, unmonitor, tag_id):
+def apply_artists(add, tag, monitor, unmonitor, tag_id, owners, labels):
     failures = []
     folders = lidarr("GET", "rootfolder")
     folder = next((f for f in folders if f["path"].rstrip("/") == ROOT_FOLDER.rstrip("/")), None) if ROOT_FOLDER else None
@@ -206,11 +255,13 @@ def apply_artists(add, tag, monitor, unmonitor, tag_id):
             if not found:
                 raise ValueError("not found in Lidarr metadata")
             a = found[0]
+            path = home(folders, sorted(labels[t] for t in owners.get(m, ()) if t in labels)) or folder["path"]
+            base = next(f for f in folders if f["path"] == path)
             a.update(
-                qualityProfileId=folder["defaultQualityProfileId"],
-                metadataProfileId=folder["defaultMetadataProfileId"],
-                rootFolderPath=folder["path"], monitored=w,
-                monitorNewItems="all" if w else "none", tags=[tag_id],
+                qualityProfileId=base["defaultQualityProfileId"],
+                metadataProfileId=base["defaultMetadataProfileId"],
+                rootFolderPath=path, monitored=w,
+                monitorNewItems="all" if w else "none", tags=[tag_id, *sorted(owners.get(m, ()))],
                 addOptions={"monitor": "all" if w else "none", "searchForMissingAlbums": w})
             lidarr("POST", "artist", a)
         except (urllib.error.URLError, ValueError, KeyError) as e:
@@ -328,12 +379,96 @@ def slack(text, blocks=None):
         print(f"slack: {r.get('error')}")
 
 
+def quality_items(items, allowed):
+    """Pure: the profile's items with only the named groups or qualities allowed."""
+    out = json.loads(json.dumps(items))
+    for i in out:
+        on = (i.get("name") or i["quality"]["name"]) in allowed
+        i["allowed"] = on
+        for j in i.get("items", []):
+            j["allowed"] = on
+    return out
+
+
+def item_id(items, name):
+    return next(i.get("id") or i["quality"]["id"] for i in items if (i.get("name") or i["quality"]["name"]) == name)
+
+
+def delay_items(items, wanted):
+    """Pure: delay items reordered and timed as wanted [{protocol, delay}]."""
+    by = {i["name"].lower(): dict(i) for i in items}
+    out = []
+    for w in wanted:
+        i = by.pop(w["protocol"].lower())
+        i.update(delay=int(w.get("delay", 0)), allowed=True)
+        out.append(i)
+    return out + list(by.values())
+
+
+def apply_settings(cfg):
+    """Brings Lidarr in line with LIDARR_SETTINGS. Returns failures."""
+    failures = []
+    qp = cfg.get("qualityProfile")
+    pid = None
+    if qp:
+        profiles = lidarr("GET", "qualityprofile")
+        cur = next((x for x in profiles if x["name"] == qp["name"]), None)
+        base = cur or {k: v for k, v in profiles[0].items() if k != "id"}
+        items = quality_items(base["items"], set(qp["allowed"]))
+        body = dict(base, name=qp["name"], items=items, upgradeAllowed=True, cutoff=item_id(items, qp["cutoff"]))
+        if cur is None:
+            pid = lidarr("POST", "qualityprofile", body)["id"]
+        else:
+            pid = cur["id"]
+            if (cur["items"], cur["cutoff"], cur["upgradeAllowed"]) != (body["items"], body["cutoff"], True):
+                lidarr("PUT", f"qualityprofile/{pid}", body)
+    mp = cfg.get("metadataProfile")
+    if mp:
+        cur = next(x for x in lidarr("GET", "metadataprofile") if x["name"] == mp["name"])
+        types = [dict(t, allowed=t["albumType"]["name"] in mp["primaryTypes"]) for t in cur["primaryAlbumTypes"]]
+        if types != cur["primaryAlbumTypes"]:
+            lidarr("PUT", f"metadataprofile/{cur['id']}", dict(cur, primaryAlbumTypes=types))
+    folders = lidarr("GET", "rootfolder")
+    meta = folders[0]["defaultMetadataProfileId"] if folders else 1
+    for path in cfg.get("rootFolders", []):
+        f = next((x for x in folders if x["path"].rstrip("/") == path.rstrip("/")), None)
+        try:
+            if f is None:
+                lidarr("POST", "rootfolder", {"name": os.path.basename(path.rstrip("/")).title(), "path": path,
+                                              "defaultQualityProfileId": pid or 1, "defaultMetadataProfileId": meta,
+                                              "defaultMonitorOption": "all", "defaultNewItemMonitorOption": "all", "defaultTags": []})
+            elif pid and f["defaultQualityProfileId"] != pid:
+                lidarr("PUT", f"rootfolder/{f['id']}", dict(f, defaultQualityProfileId=pid))
+        except urllib.error.URLError as e:
+            failures.append(f"root folder {path} (the folder must exist and be writable by Lidarr): {e}")
+    if cfg.get("delayProfile"):
+        d = next(x for x in lidarr("GET", "delayprofile") if not x["tags"])
+        items = delay_items(d["items"], cfg["delayProfile"])
+        if items != d["items"]:
+            lidarr("PUT", f"delayprofile/{d['id']}", dict(d, items=items))
+    want = cfg.get("indexerPriority", {})
+    have = set()
+    for i in lidarr("GET", "indexer"):
+        have.add(i["name"])
+        if i["name"] in want and i["priority"] != want[i["name"]]:
+            lidarr("PUT", f"indexer/{i['id']}", dict(i, priority=want[i["name"]]))
+    missing = [n for n in want if n not in have]
+    for path, names in (("downloadclient", cfg.get("downloadClients", [])), ("notification", cfg.get("connections", []))):
+        have = {x["name"] for x in lidarr("GET", path)}
+        missing += [n for n in names if n not in have]
+    if missing:
+        failures.append(f"missing in Lidarr: {', '.join(missing)}")
+    return failures
+
+
 def main():
     if not LIDARR_KEY:
         sys.exit("missing env: LIDARR_API_KEY")
     if not PEOPLE:
         sys.exit("missing env: PEOPLE")
-    failures, names, top, liked_keys, people = [], {}, set(), set(), []
+    failures, names, top, liked_keys, people, keys_by_tag, labels = [], {}, set(), set(), [], {}, {}
+    if LIDARR_SETTINGS and not DRY_RUN:
+        failures += apply_settings(LIDARR_SETTINGS)
     for p in PEOPLE:
         folder = os.path.join(EXPORTS_DIR, p["name"])
         plays, liked, followed = read_export(folder)
@@ -345,6 +480,10 @@ def main():
         for name in best + [a for a, _, _ in liked] + followed:
             names.setdefault(norm(name), name)
         top |= {norm(a) for a in best}
+        pid = tag_id_of(p["name"].lower(), create=True)
+        if pid is not None:
+            labels[pid] = p["name"].lower()
+            keys_by_tag.setdefault(pid, set()).update(norm(n) for n in best + [a for a, _, _ in liked] + followed)
         liked_keys |= {norm(a) for a, _, _ in liked}
         people.append((p, liked))
     artists = lidarr("GET", "artist")
@@ -357,8 +496,20 @@ def main():
     print(f"{len(names)} artists, {len(top)} top, {len(mbid)} mapped; add {len(add)}, tag {len(tag)}, "
           f"monitor {len(monitor)}, unmonitor {len(unmonitor)}, unmapped {len(unmapped)}" + (" (dry run)" if DRY_RUN else ""))
     if not DRY_RUN:
-        failures += apply_artists(add, tag, monitor, unmonitor, tag_id)
+        owners = person_tags(keys_by_tag, mbid)
+        failures += apply_artists(add, tag, monitor, unmonitor, tag_id, owners, labels)
         artists = lidarr("GET", "artist")
+        for t, ids in tag_people(owners, artists).items():
+            try:
+                lidarr("PUT", "artist/editor", {"artistIds": ids, "tags": [t], "applyTags": "add"})
+            except urllib.error.URLError as e:
+                failures.append(f"person tag {t} on {len(ids)} artists: {e}")
+        artists = lidarr("GET", "artist")
+        for path, ids in placement(artists, labels, lidarr("GET", "rootfolder")).items():
+            try:
+                lidarr("PUT", "artist/editor", {"artistIds": ids, "rootFolderPath": path, "moveFiles": True})
+            except urllib.error.URLError as e:
+                failures.append(f"move {len(ids)} artists to {path}: {e}")
     all_liked = [t for _, liked in people for t in liked]
     albums, switch_on, unmatched = plan_albums(all_liked, artists, lambda i: lidarr("GET", f"album?artistId={i}"))
     names_by_id = {a["id"]: a["artistName"] for a in artists}
@@ -429,6 +580,26 @@ def self_test():
     # union rule: dropped (8) and followed-only (3) stop; liked-only (6) stays; ex-top liked (7) resets; keep (5, 9) and by hand (10) untouched
     assert sorted(a["id"] for a in unmonitor) == [3, 7, 8], unmonitor
     assert unmapped == ["Unmapped"], unmapped
+
+    owners = person_tags({20: {"top", "liked"}, 21: {"liked", "unmapped"}}, mbid)
+    assert owners == {"m1": {20}, "m6": {20, 21}}, owners
+    assert tag_people(owners, [{"id": 6, "foreignArtistId": "m6", "tags": [7, 20]}, {"id": 10, "foreignArtistId": "m10", "tags": []}]) == {21: [6]}
+
+    folders = [{"path": "/music/caleb"}, {"path": "/music/tracey/"}, {"path": "/music/shared"}]
+    assert home(folders, ["caleb"]) == "/music/caleb" and home(folders, ["caleb", "tracey"]) == "/music/shared"
+    assert home(folders, []) is None and home(folders, ["bob"]) is None
+    moved = placement([{"id": 1, "tags": [20], "rootFolderPath": "/music/caleb/"}, {"id": 2, "tags": [20, 21], "rootFolderPath": "/music/caleb"},
+                       {"id": 3, "tags": [21], "rootFolderPath": "/music"}, {"id": 4, "tags": [], "rootFolderPath": "/music"}],
+                      {20: "caleb", 21: "tracey"}, folders)
+    assert moved == {"/music/shared": [2], "/music/tracey/": [3]}, moved
+
+    q = [{"quality": {"id": 0, "name": "Unknown"}, "allowed": True}, {"name": "Lossless", "id": 1005, "allowed": False,
+         "items": [{"quality": {"id": 6, "name": "FLAC"}, "allowed": False}]}]
+    q2 = quality_items(q, {"Lossless"})
+    assert [i["allowed"] for i in q2] == [False, True] and q2[1]["items"][0]["allowed"] and not q[1]["allowed"]
+    assert item_id(q2, "Lossless") == 1005 and item_id(q2, "Unknown") == 0
+    d = [{"name": "Torrent", "protocol": "T", "allowed": True, "delay": 0}, {"name": "Usenet", "protocol": "U", "allowed": True, "delay": 0}]
+    assert [(i["name"], i["delay"]) for i in delay_items(d, [{"protocol": "usenet"}, {"protocol": "torrent", "delay": 30}])] == [("Usenet", 0), ("Torrent", 30)]
 
     albums = {6: [{"id": 60, "title": "OK Computer (Remastered)", "monitored": False}, {"id": 61, "title": "Kid A", "monitored": False}]}
     lib = [{"id": 6, "artistName": "Radiohead", "monitored": False}]

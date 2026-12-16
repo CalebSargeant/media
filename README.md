@@ -52,7 +52,15 @@ data" (Account data) in Spotify's privacy settings, unzips the archive into
 `<exports>/<name>`, and exports again every few months. The job runs daily and is
 idempotent: it monitors each person's `topN` most played artists, the albums
 holding their liked songs, adds followed artists unmonitored and, with
-`playlist: true`, keeps a "<name> · Liked songs" playlist in Plex.
+`playlist: true`, keeps a "<name> · Liked songs" playlist in Plex. Each artist
+is tagged with the lowercased name of whoever brought it in; artists the job didn't
+add (no `spotify` tag) are never changed. Lidarr root folders named after each person
+(`…/caleb`, `…/tracey`) plus `…/shared` keep a person-tagged artist in its owner's
+folder, so a Plex music library per person (own folder + shared) holds only their
+music.
+`spotifySync.lidarr` keeps Lidarr's own settings in values: the quality profile
+used by every root folder, the delay profile and indexer priorities. Download
+clients, indexers and connections hold keys, so the job only checks they exist.
 
 slskd and Soularr add Soulseek as a music source for Lidarr. Soularr searches slskd
 for Lidarr's missing albums every `soularr.interval` seconds, preferring FLAC, and
