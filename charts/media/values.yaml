@@ -480,6 +480,15 @@ spotifySync:
   lidarrUrl: ""
   plexUrl: ""
   plexMusicSection: ""
+  # Lidarr settings applied on each run; empty leaves Lidarr as it is. Download
+  # clients, indexers and connections hold keys, so they are only checked by name.
+  lidarr: {}
+  #  qualityProfile: {name: Lossless preferred, allowed: [High Quality Lossy, Lossless], cutoff: Lossless}
+  #  rootFolders: [/music/caleb, /music/tracey, /music/shared]
+  #  delayProfile: [{protocol: usenet, delay: 0}, {protocol: torrent, delay: 30}]
+  #  indexerPriority: {NZBHydra2: 5}
+  #  downloadClients: [SABnzbd, qBittorrent]
+  #  connections: [Plex]
   resources:
     requests:
       cpu: 10m

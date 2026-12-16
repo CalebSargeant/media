@@ -56,6 +56,9 @@ add (no `spotify` tag) are never changed. Lidarr root folders named after each p
 (`…/caleb`, `…/tracey`) plus `…/shared` keep a person-tagged artist in its owner's
 folder, so a Plex music library per person (own folder + shared) holds only their
 music.
+`spotifySync.lidarr` keeps Lidarr's own settings in values: the quality profile
+used by every root folder, the delay profile and indexer priorities. Download
+clients, indexers and connections hold keys, so the job only checks they exist.
 
 `seedConfigMap` on radarr, sonarr and prowlarr names a ConfigMap holding a
 `config.xml`, copied into `/config` on every start. The exportarr metrics sidecar

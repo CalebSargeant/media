@@ -33,7 +33,7 @@ spec:
                 - python
                 - /app/spotify-sync.py
               env:
-                {{- range list (list "DRY_RUN" $app.dryRun) (list "PEOPLE" (toJson $app.people)) (list "ROOT_FOLDER" $app.rootFolder) (list "TAG" $app.tag) (list "KEEP_TAG" $app.keepTag) (list "SLACK_CHANNEL" $app.slackChannel) (list "LIDARR_URL" $app.lidarrUrl) (list "PLEX_URL" $app.plexUrl) (list "PLEX_MUSIC_SECTION" $app.plexMusicSection) }}
+                {{- range list (list "DRY_RUN" $app.dryRun) (list "PEOPLE" (toJson $app.people)) (list "ROOT_FOLDER" $app.rootFolder) (list "TAG" $app.tag) (list "KEEP_TAG" $app.keepTag) (list "SLACK_CHANNEL" $app.slackChannel) (list "LIDARR_URL" $app.lidarrUrl) (list "PLEX_URL" $app.plexUrl) (list "PLEX_MUSIC_SECTION" $app.plexMusicSection) (list "LIDARR_SETTINGS" (ternary (toJson $app.lidarr) "" (not (empty $app.lidarr)))) }}
                 {{- if index . 1 }}
                 - name: {{ index . 0 }}
                   value: {{ index . 1 | quote }}
