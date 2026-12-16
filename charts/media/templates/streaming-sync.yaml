@@ -32,7 +32,7 @@ spec:
                 - python
                 - /app/sync.py
               env:
-                {{- range list (list "DRY_RUN" $app.dryRun) (list "REGION" $app.region) (list "PROVIDERS" $app.providers) (list "KEEP_TAG" $app.keepTag) (list "MAX_REMOVE" $app.maxRemove) (list "SLACK_CHANNEL" $app.slackChannel) (list "RADARR_URL" $app.radarrUrl) (list "SONARR_URL" $app.sonarrUrl) }}
+                {{- range list (list "DRY_RUN" $app.dryRun) (list "REGION" $app.region) (list "PROVIDERS" $app.providers) (list "KEEP_TAG" $app.keepTag) (list "MAX_REMOVE" $app.maxRemove) (list "SEARCH_LIMIT" $app.searchLimit) (list "SLACK_CHANNEL" $app.slackChannel) (list "RADARR_URL" $app.radarrUrl) (list "SONARR_URL" $app.sonarrUrl) }}
                 {{- if index . 1 }}
                 - name: {{ index . 0 }}
                   value: {{ index . 1 | quote }}
