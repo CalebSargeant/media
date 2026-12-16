@@ -2,7 +2,8 @@
 
 Helm chart for a self-hosted media stack: Plex, Overseerr, Sonarr, Radarr, Lidarr,
 Bindery, Bazarr, Prowlarr, NZBHydra2, Spotweb, FlareSolverr, qBittorrent, SABnzbd, Recyclarr
-and a job that drops titles you can already stream.
+a job that drops titles you can already stream, and one that adds your Spotify
+artists to Lidarr and monitors only your most played.
 
 ## Install
 
@@ -41,6 +42,7 @@ The chart creates no Secrets. Point it at ones you manage:
 | spotweb | `database.existingSecret` | `password` (or `database.passwordKey`) |
 | spotweb bridge | `bridge.radarr.existingSecret` | `RADARR_API_KEY` (or `bridge.radarr.apiKeyKey`) |
 | recyclarr | `existingSecret` | `SONARR_API_KEY`, `RADARR_API_KEY` |
+| spotifySync | `existingSecret` | `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `SPOTIFY_REFRESH_TOKEN`, `LIDARR_API_KEY`, optional `SLACK_BOT_TOKEN` |
 | streamingSync | `existingSecret` | `TMDB_API_KEY`, `RADARR_API_KEY`, `SONARR_API_KEY`, optional `SLACK_BOT_TOKEN` |
 
 `seedConfigMap` on radarr, sonarr and prowlarr names a ConfigMap holding a

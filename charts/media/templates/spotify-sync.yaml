@@ -1,0 +1,75 @@
+{{- $app := .Values.spotifySync -}}
+{{- if $app.enabled }}
+{{- $secret := required "spotifySync.existingSecret is required" $app.existingSecret }}
+{{ include "media.claim" (dict "root" . "name" $app.persistence.claimName "vol" $app.persistence "owner" $app) }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spotify-sync-script
+  namespace: {{ .Release.Namespace }}
+  {{- include "media.labels" (dict "app" $app) | nindent 2 }}
+data:
+  {{- toYaml (dict "spotify-sync.py" (.Files.Get "files/spotify-sync.py")) | nindent 2 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: spotify-sync
+  namespace: {{ .Release.Namespace }}
+  {{- include "media.labels" (dict "app" $app) | nindent 2 }}
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 1800
+      backoffLimit: 1
+      template:
+        spec:
+          automountServiceAccountToken: false
+          containers:
+            - command:
+                - python
+                - /app/spotify-sync.py
+              env:
+                {{- range list (list "DRY_RUN" $app.dryRun) (list "TOP_N" $app.topN) (list "TIME_RANGE" $app.timeRange) (list "ROOT_FOLDER" $app.rootFolder) (list "TAG" $app.tag) (list "KEEP_TAG" $app.keepTag) (list "SLACK_CHANNEL" $app.slackChannel) (list "LIDARR_URL" $app.lidarrUrl) }}
+                {{- if index . 1 }}
+                - name: {{ index . 0 }}
+                  value: {{ index . 1 | quote }}
+                {{- end }}
+                {{- end }}
+                {{- range list "SPOTIFY_CLIENT_ID" "SPOTIFY_CLIENT_SECRET" "SPOTIFY_REFRESH_TOKEN" "LIDARR_API_KEY" }}
+                - name: {{ . }}
+                  valueFrom:
+                    secretKeyRef:
+                      key: {{ . }}
+                      name: {{ $secret }}
+                {{- end }}
+                - name: SLACK_BOT_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      key: SLACK_BOT_TOKEN
+                      name: {{ $secret }}
+                      optional: true
+              image: {{ $app.image }}
+              name: spotify-sync
+              resources:
+                {{- toYaml $app.resources | nindent 16 }}
+              volumeMounts:
+                - mountPath: /app
+                  name: script
+                - mountPath: /state
+                  name: state
+          {{- include "media.placement" $app | nindent 10 }}
+          restartPolicy: Never
+          volumes:
+            - configMap:
+                name: spotify-sync-script
+              name: script
+            - name: state
+              persistentVolumeClaim:
+                claimName: {{ $app.persistence.claimName }}
+  schedule: {{ $app.schedule | quote }}
+  successfulJobsHistoryLimit: 3
+{{- end }}

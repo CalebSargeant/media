@@ -138,6 +138,10 @@ spotweb:
       url: http://radarr.media.svc.cluster.local:7878
       existingSecret: radarr-api
 
+spotifySync:
+  enabled: true
+  existingSecret: spotify-sync
+
 streamingSync:
   enabled: true
   existingSecret: streaming-sync

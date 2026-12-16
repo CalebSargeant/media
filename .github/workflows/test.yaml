@@ -27,6 +27,7 @@ jobs:
         run: |
           python3 charts/media/files/spotweb-bridge.py --self-test
           python3 charts/media/files/dvd-flatten.py --self-test
+          python3 charts/media/files/spotify-sync.py --self-test
 
       - name: Lint with defaults (every app off)
         run: helm lint charts/media

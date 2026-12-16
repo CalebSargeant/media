@@ -447,3 +447,40 @@ streamingSync:
       memory: 64Mi
     limits:
       memory: 256Mi
+
+spotifySync:
+  enabled: false
+  image: python:3.12.16-slim
+  schedule: "30 5 * * *"
+  # Secret with SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, SPOTIFY_REFRESH_TOKEN,
+  # LIDARR_API_KEY and, optionally, SLACK_BOT_TOKEN. One-time setup: create a Spotify
+  # app (its owner needs Premium) with redirect URI http://127.0.0.1:8888/callback,
+  # authorize it for the scopes user-follow-read and user-top-read, and store the
+  # refresh token. Spotify expires refresh tokens after 6 months; the job posts a new
+  # authorize link to Slack when that happens.
+  existingSecret: ""
+  # Each setting below is a string and becomes an env var when non-empty; empty
+  # ones use the script's default (dry run off only when "false", top 20,
+  # long_term, the first root folder, tags spotify and keep).
+  dryRun: "true"
+  topN: ""
+  timeRange: ""
+  rootFolder: ""
+  tag: ""
+  keepTag: ""
+  slackChannel: ""
+  # Defaults to the lidarr Service in the `media` namespace.
+  lidarrUrl: ""
+  # Holds the rotated Spotify refresh token between runs.
+  persistence:
+    claimName: spotify-sync-state
+    size: 64Mi
+    accessMode: ReadWriteOnce
+    storageClass: ""
+    source: {}
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
