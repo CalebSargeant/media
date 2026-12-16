@@ -140,6 +140,42 @@ flaresolverr:
       memory: 1Gi
   ingresses: []
 
+# Rule-based import lists built from TMDb (files/import-lists.py), served in-cluster at
+# http://import-lists.<namespace>:<port>/<name> for a Radarr "Custom Lists" or Sonarr
+# "Custom List" import list. Each list is rebuilt every refreshHours.
+importLists:
+  enabled: false
+  image: python:3.12.16-slim
+  port: 8080
+  # Secret with TMDB_API_KEY (a TMDb v3 API key).
+  existingSecret: ""
+  refreshHours: 24
+  # Each list:
+  #   name: good-movies    # served at /good-movies
+  #   kind: movie          # movie for Radarr, tv for Sonarr
+  #   discover: {}         # TMDb /discover/movie or /discover/tv parameters, sent as-is
+  #   seedsUrl: ""         # a list in the same shape, served as part of this one, whose
+  #                        # titles' TMDb recommendations become candidates
+  #   filter: {}           # rules for discovered and recommended titles (never seeds):
+  #                        # genres, excludeGenres, minRating, maxRating, minVotes, minYear,
+  #                        # maxYear, languages, exclude, excludeKeywords, certifications
+  #   sort: votes          # rating, votes, popularity or year, highest first
+  #   limit: 100           # most titles beyond the seeds
+  # A list needs discover or seedsUrl.
+  lists: []
+  #  - name: good-movies
+  #    kind: movie
+  #    discover:
+  #      primary_release_date.gte: "2000-01-01"
+  #      vote_average.gte: 7
+  #      vote_count.gte: 300
+  resources:
+    requests:
+      cpu: 10m
+      memory: 48Mi
+    limits:
+      memory: 256Mi
+
 lidarr:
   enabled: false
   image: linuxserver/lidarr:3.1.6

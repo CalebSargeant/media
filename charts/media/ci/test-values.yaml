@@ -60,6 +60,28 @@ bindery:
 flaresolverr:
   enabled: true
 
+importLists:
+  enabled: true
+  existingSecret: import-lists
+  lists:
+    - name: good-movies
+      kind: movie
+      discover:
+        primary_release_date.gte: "2000-01-01"
+        vote_average.gte: 7
+        vote_count.gte: 300
+    - name: kids-series
+      kind: tv
+      seedsUrl: https://example.com/kids-series.json
+      filter:
+        minRating: 7
+        certifications:
+          US: [TV-Y]
+          NL: [AL, "6"]
+        exclude: [114718]
+      sort: votes
+      limit: 50
+
 lidarr:
   enabled: true
 
