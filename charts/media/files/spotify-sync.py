@@ -15,7 +15,10 @@ into EXPORTS_DIR/<name>. From each export:
 Every artist from a person's export also gets that person's name as a tag
 (caleb, tracey), so Lidarr shows whose it is. Artists tagged KEEP_TAG are never
 changed, and artists without TAG (added by hand, even with a person tag) are left
-alone. The run is idempotent, so it can run daily.
+alone. Any artist with a person tag lives in the Lidarr root folder named after
+that person (…/caleb), or in …/shared when several people have it, so each
+person's Plex library holds only their music. The run is idempotent, so it can
+run daily.
 
 Run with --self-test to check the parsing and planning without network access.
 """
@@ -188,6 +191,22 @@ def tag_people(owners, artists):
     return out
 
 
+def home(folders, people):
+    """Pure: the root folder path for an artist owned by these person names, or None."""
+    want = people[0] if len(people) == 1 else "shared" if people else None
+    return next((f["path"] for f in folders if os.path.basename(f["path"].rstrip("/")).lower() == want), None)
+
+
+def placement(artists, labels, folders):
+    """Pure: {root folder path: [artist id]} for person-tagged artists outside their home."""
+    moves = {}
+    for a in artists:
+        target = home(folders, sorted(labels[t] for t in a.get("tags", []) if t in labels))
+        if target and (a.get("rootFolderPath") or "").rstrip("/") != target.rstrip("/"):
+            moves.setdefault(target, []).append(a["id"])
+    return moves
+
+
 def tag_id_of(label, create):
     for t in lidarr("GET", "tag"):
         if t["label"].lower() == label.lower():
@@ -215,7 +234,7 @@ def lookup_mbids(names, artists):
     return found
 
 
-def apply_artists(add, tag, monitor, unmonitor, tag_id, owners):
+def apply_artists(add, tag, monitor, unmonitor, tag_id, owners, labels):
     failures = []
     folders = lidarr("GET", "rootfolder")
     folder = next((f for f in folders if f["path"].rstrip("/") == ROOT_FOLDER.rstrip("/")), None) if ROOT_FOLDER else None
@@ -228,10 +247,12 @@ def apply_artists(add, tag, monitor, unmonitor, tag_id, owners):
             if not found:
                 raise ValueError("not found in Lidarr metadata")
             a = found[0]
+            path = home(folders, sorted(labels[t] for t in owners.get(m, ()) if t in labels)) or folder["path"]
+            base = next(f for f in folders if f["path"] == path)
             a.update(
-                qualityProfileId=folder["defaultQualityProfileId"],
-                metadataProfileId=folder["defaultMetadataProfileId"],
-                rootFolderPath=folder["path"], monitored=w,
+                qualityProfileId=base["defaultQualityProfileId"],
+                metadataProfileId=base["defaultMetadataProfileId"],
+                rootFolderPath=path, monitored=w,
                 monitorNewItems="all" if w else "none", tags=[tag_id, *sorted(owners.get(m, ()))],
                 addOptions={"monitor": "all" if w else "none", "searchForMissingAlbums": w})
             lidarr("POST", "artist", a)
@@ -355,7 +376,7 @@ def main():
         sys.exit("missing env: LIDARR_API_KEY")
     if not PEOPLE:
         sys.exit("missing env: PEOPLE")
-    failures, names, top, liked_keys, people, keys_by_tag = [], {}, set(), set(), [], {}
+    failures, names, top, liked_keys, people, keys_by_tag, labels = [], {}, set(), set(), [], {}, {}
     for p in PEOPLE:
         folder = os.path.join(EXPORTS_DIR, p["name"])
         plays, liked, followed = read_export(folder)
@@ -369,6 +390,7 @@ def main():
         top |= {norm(a) for a in best}
         pid = tag_id_of(p["name"].lower(), create=True)
         if pid is not None:
+            labels[pid] = p["name"].lower()
             keys_by_tag.setdefault(pid, set()).update(norm(n) for n in best + [a for a, _, _ in liked] + followed)
         liked_keys |= {norm(a) for a, _, _ in liked}
         people.append((p, liked))
@@ -383,13 +405,19 @@ def main():
           f"monitor {len(monitor)}, unmonitor {len(unmonitor)}, unmapped {len(unmapped)}" + (" (dry run)" if DRY_RUN else ""))
     if not DRY_RUN:
         owners = person_tags(keys_by_tag, mbid)
-        failures += apply_artists(add, tag, monitor, unmonitor, tag_id, owners)
+        failures += apply_artists(add, tag, monitor, unmonitor, tag_id, owners, labels)
         artists = lidarr("GET", "artist")
         for t, ids in tag_people(owners, artists).items():
             try:
                 lidarr("PUT", "artist/editor", {"artistIds": ids, "tags": [t], "applyTags": "add"})
             except urllib.error.URLError as e:
                 failures.append(f"person tag {t} on {len(ids)} artists: {e}")
+        artists = lidarr("GET", "artist")
+        for path, ids in placement(artists, labels, lidarr("GET", "rootfolder")).items():
+            try:
+                lidarr("PUT", "artist/editor", {"artistIds": ids, "rootFolderPath": path, "moveFiles": True})
+            except urllib.error.URLError as e:
+                failures.append(f"move {len(ids)} artists to {path}: {e}")
     all_liked = [t for _, liked in people for t in liked]
     albums, switch_on, unmatched = plan_albums(all_liked, artists, lambda i: lidarr("GET", f"album?artistId={i}"))
     names_by_id = {a["id"]: a["artistName"] for a in artists}
@@ -464,6 +492,14 @@ def self_test():
     owners = person_tags({20: {"top", "liked"}, 21: {"liked", "unmapped"}}, mbid)
     assert owners == {"m1": {20}, "m6": {20, 21}}, owners
     assert tag_people(owners, [{"id": 6, "foreignArtistId": "m6", "tags": [7, 20]}, {"id": 10, "foreignArtistId": "m10", "tags": []}]) == {21: [6]}
+
+    folders = [{"path": "/music/caleb"}, {"path": "/music/tracey/"}, {"path": "/music/shared"}]
+    assert home(folders, ["caleb"]) == "/music/caleb" and home(folders, ["caleb", "tracey"]) == "/music/shared"
+    assert home(folders, []) is None and home(folders, ["bob"]) is None
+    moved = placement([{"id": 1, "tags": [20], "rootFolderPath": "/music/caleb/"}, {"id": 2, "tags": [20, 21], "rootFolderPath": "/music/caleb"},
+                       {"id": 3, "tags": [21], "rootFolderPath": "/music"}, {"id": 4, "tags": [], "rootFolderPath": "/music"}],
+                      {20: "caleb", 21: "tracey"}, folders)
+    assert moved == {"/music/shared": [2], "/music/tracey/": [3]}, moved
 
     albums = {6: [{"id": 60, "title": "OK Computer (Remastered)", "monitored": False}, {"id": 61, "title": "Kid A", "monitored": False}]}
     lib = [{"id": 6, "artistName": "Radiohead", "monitored": False}]

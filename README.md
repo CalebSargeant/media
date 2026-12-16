@@ -54,7 +54,10 @@ idempotent: it monitors each person's `topN` most played artists, the albums
 holding their liked songs, adds followed artists unmonitored and, with
 `playlist: true`, keeps a "<name> · Liked songs" playlist in Plex. Each artist
 is tagged with the lowercased name of whoever brought it in; artists the job didn't
-add (no `spotify` tag) are never changed.
+add (no `spotify` tag) are never changed. Lidarr root folders named after each person
+(`…/caleb`, `…/tracey`) plus `…/shared` keep a person-tagged artist in its owner's
+folder, so a Plex music library per person (own folder + shared) holds only their
+music.
 
 slskd and Soularr add Soulseek as a music source for Lidarr. Soularr searches slskd
 for Lidarr's missing albums every `soularr.interval` seconds, preferring FLAC, and
