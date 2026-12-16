@@ -348,6 +348,84 @@ sabnzbd:
     source: {}
   ingresses: []
 
+# Soulseek client. Soularr drives it; the web UI is for watching transfers.
+slskd:
+  enabled: false
+  image: slskd/slskd:0.26.2
+  imagePullPolicy: IfNotPresent
+  # Secret, loaded whole as env: SLSKD_SLSK_USERNAME, SLSKD_SLSK_PASSWORD (the
+  # Soulseek account), SLSKD_API_KEY (16-255 characters, for Soularr) and,
+  # optionally, SLSKD_USERNAME and SLSKD_PASSWORD for the web UI (default slskd/slskd).
+  existingSecret: ""
+  # Port peers connect in on. Soulseek works without it, but finds and fetches
+  # far less, so forward it on the router to the node's `listenNodePort`.
+  listenPort: 50300
+  service:
+    # Fixed node port for the peer listener; empty lets Kubernetes pick one.
+    listenNodePort: null
+  # Both on the shared `downloads` volume, mounted at /downloads, so Lidarr sees them.
+  downloadsDir: /downloads/slskd/complete
+  incompleteDir: /downloads/slskd/incomplete
+  resources:
+    requests:
+      cpu: 10m
+      memory: 192Mi
+    limits:
+      memory: 1Gi
+  persistence:
+    claimName: slskd-data
+    size: 2Gi
+    accessMode: ReadWriteOnce
+    storageClass: ""
+    source: {}
+  ingresses: []
+
+# Searches slskd for the albums Lidarr is missing, downloads them into
+# slskd.downloadsDir and has Lidarr import them from there into its root folders.
+soularr:
+  enabled: false
+  image: mrusse08/soularr:v1.2.3
+  imagePullPolicy: IfNotPresent
+  # Secret, loaded whole as env: LIDARR_API_KEY and SLSKD_API_KEY (the same value
+  # as slskd's). config.ini reads them as ${NAME}.
+  existingSecret: ""
+  # Seconds between runs.
+  interval: "300"
+  # config.ini; see https://github.com/mrusse/soularr for every option. Both
+  # download_dir values are slskd.downloadsDir, since all three apps mount the
+  # downloads volume at /downloads.
+  config: |
+    [Lidarr]
+    api_key = ${LIDARR_API_KEY}
+    host_url = http://lidarr:8686
+    download_dir = /downloads/slskd/complete
+
+    [Slskd]
+    api_key = ${SLSKD_API_KEY}
+    host_url = http://slskd:5030
+    download_dir = /downloads/slskd/complete
+    delete_searches = True
+    stalled_timeout = 3600
+
+    [Search Settings]
+    allowed_filetypes = flac 24/192,flac 24/96,flac 24/48,flac 16/44.1,flac,mp3 320
+    search_type = incrementing_page
+    number_of_albums_to_grab = 10
+    search_retry_wait_hours = 24
+    ignore_failed_users = True
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      memory: 512Mi
+  persistence:
+    claimName: soularr-data
+    size: 1Gi
+    accessMode: ReadWriteOnce
+    storageClass: ""
+    source: {}
+
 sonarr:
   enabled: false
   image: linuxserver/sonarr:4.0.20

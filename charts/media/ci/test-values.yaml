@@ -124,6 +124,20 @@ sabnzbd:
   scripts:
     enabled: true
 
+slskd:
+  enabled: true
+  existingSecret: soulseek
+  service:
+    listenNodePort: 30300
+  ingresses:
+    - name: slskd
+      rules:
+        - host: slskd.example.com
+
+soularr:
+  enabled: true
+  existingSecret: soulseek
+
 sonarr:
   enabled: true
 
