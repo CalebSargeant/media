@@ -452,32 +452,32 @@ spotifySync:
   enabled: false
   image: python:3.12.16-slim
   schedule: "30 5 * * *"
-  # Secret with SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, SPOTIFY_REFRESH_TOKEN,
-  # LIDARR_API_KEY and, optionally, SLACK_BOT_TOKEN. One-time setup: create a Spotify
-  # app (its owner needs Premium) with redirect URI http://127.0.0.1:8888/callback,
-  # authorize it for the scopes user-follow-read and user-top-read, and store the
-  # refresh token. Spotify expires refresh tokens after 6 months; the job posts a new
-  # authorize link to Slack when that happens.
+  # Secret, loaded whole as env: LIDARR_API_KEY and, optionally, SLACK_BOT_TOKEN,
+  # PLEX_TOKEN and PLEX_TOKEN_<NAME> (a person's own token, so their playlist lands
+  # in their Plex account).
   existingSecret: ""
+  # Each person's unzipped Spotify data export lives in <exports>/<name>. topN: how
+  # many of their most played artists to monitor fully (0 = none). playlist: keep a
+  # "<name> · Liked songs" playlist in Plex.
+  people: []
+  #  - name: caleb
+  #    topN: 20
+  #    playlist: false
+  # Volume source holding the exports, mounted read-only at /exports, e.g.
+  # hostPath: {path: /mnt/raid/spotify-exports}
+  exports: {}
   # Each setting below is a string and becomes an env var when non-empty; empty
-  # ones use the script's default (dry run off only when "false", top 20,
-  # long_term, the first root folder, tags spotify and keep).
+  # ones use the script's default (dry run off only when "false", the first root
+  # folder, tags spotify and keep, the first Plex music library).
   dryRun: "true"
-  topN: ""
-  timeRange: ""
   rootFolder: ""
   tag: ""
   keepTag: ""
   slackChannel: ""
-  # Defaults to the lidarr Service in the `media` namespace.
+  # Default to the lidarr and plex Services in the `media` namespace.
   lidarrUrl: ""
-  # Holds the rotated Spotify refresh token between runs.
-  persistence:
-    claimName: spotify-sync-state
-    size: 64Mi
-    accessMode: ReadWriteOnce
-    storageClass: ""
-    source: {}
+  plexUrl: ""
+  plexMusicSection: ""
   resources:
     requests:
       cpu: 10m

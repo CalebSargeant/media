@@ -141,6 +141,14 @@ spotweb:
 spotifySync:
   enabled: true
   existingSecret: spotify-sync
+  people:
+    - name: caleb
+      topN: 20
+    - name: partner
+      playlist: true
+  exports:
+    hostPath:
+      path: /mnt/spotify-exports
 
 streamingSync:
   enabled: true

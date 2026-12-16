@@ -2,8 +2,8 @@
 
 Helm chart for a self-hosted media stack: Plex, Overseerr, Sonarr, Radarr, Lidarr,
 Bindery, Bazarr, Prowlarr, NZBHydra2, Spotweb, FlareSolverr, qBittorrent, SABnzbd, Recyclarr
-a job that drops titles you can already stream, and one that adds your Spotify
-artists to Lidarr and monitors only your most played.
+a job that drops titles you can already stream, and one that reads Spotify data
+exports into Lidarr and Plex.
 
 ## Install
 
@@ -42,8 +42,15 @@ The chart creates no Secrets. Point it at ones you manage:
 | spotweb | `database.existingSecret` | `password` (or `database.passwordKey`) |
 | spotweb bridge | `bridge.radarr.existingSecret` | `RADARR_API_KEY` (or `bridge.radarr.apiKeyKey`) |
 | recyclarr | `existingSecret` | `SONARR_API_KEY`, `RADARR_API_KEY` |
-| spotifySync | `existingSecret` | `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `SPOTIFY_REFRESH_TOKEN`, `LIDARR_API_KEY`, optional `SLACK_BOT_TOKEN` |
+| spotifySync | `existingSecret` | `LIDARR_API_KEY`, optional `SLACK_BOT_TOKEN`, `PLEX_TOKEN`, `PLEX_TOKEN_<NAME>` |
 | streamingSync | `existingSecret` | `TMDB_API_KEY`, `RADARR_API_KEY`, `SONARR_API_KEY`, optional `SLACK_BOT_TOKEN` |
+
+spotifySync works with free Spotify accounts. Each person requests "Download your
+data" (Account data) in Spotify's privacy settings, unzips the archive into
+`<exports>/<name>`, and exports again every few months. The job runs daily and is
+idempotent: it monitors each person's `topN` most played artists, the albums
+holding their liked songs, adds followed artists unmonitored and, with
+`playlist: true`, keeps a "<name> · Liked songs" playlist in Plex.
 
 `seedConfigMap` on radarr, sonarr and prowlarr names a ConfigMap holding a
 `config.xml`, copied into `/config` on every start. The exportarr metrics sidecar
