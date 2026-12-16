@@ -437,6 +437,8 @@ streamingSync:
   providers: ""
   keepTag: ""
   maxRemove: ""
+  # Missing titles searched per app each day, rotating through the backlog; "0" turns it off.
+  searchLimit: ""
   slackChannel: ""
   # Defaults to the radarr and sonarr Services in the `media` namespace.
   radarrUrl: ""
