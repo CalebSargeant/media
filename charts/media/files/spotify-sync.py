@@ -12,8 +12,10 @@ into EXPORTS_DIR/<name>. From each export:
 - with playlist on, liked songs already in Plex go into a "<Name> · Liked songs"
   playlist. Songs not downloaded yet are added on a later run; nothing is removed.
 
-Artists tagged KEEP_TAG are never changed, and artists without TAG (added by
-hand) are left alone. The run is idempotent, so it can run daily.
+Every artist from a person's export also gets that person's name as a tag
+(caleb, tracey), so Lidarr shows whose it is. Artists tagged KEEP_TAG are never
+changed, and artists without TAG (added by hand, even with a person tag) are left
+alone. The run is idempotent, so it can run daily.
 
 Run with --self-test to check the parsing and planning without network access.
 """
@@ -166,6 +168,26 @@ def playlist_adds(liked, tracks, existing):
     return keys, missing
 
 
+def person_tags(keys_by_tag, mbid):
+    """Pure: {MusicBrainz id: {person tag id}} from {person tag id: {artist key}}."""
+    out = {}
+    for t, keys in keys_by_tag.items():
+        for k in keys:
+            if k in mbid:
+                out.setdefault(mbid[k], set()).add(t)
+    return out
+
+
+def tag_people(owners, artists):
+    """Pure: {person tag id: [artist id]} for Lidarr artists missing their person tag."""
+    out = {}
+    for a in artists:
+        for t in owners.get(a["foreignArtistId"], ()):
+            if t not in a.get("tags", []):
+                out.setdefault(t, []).append(a["id"])
+    return out
+
+
 def tag_id_of(label, create):
     for t in lidarr("GET", "tag"):
         if t["label"].lower() == label.lower():
@@ -193,7 +215,7 @@ def lookup_mbids(names, artists):
     return found
 
 
-def apply_artists(add, tag, monitor, unmonitor, tag_id):
+def apply_artists(add, tag, monitor, unmonitor, tag_id, owners):
     failures = []
     folders = lidarr("GET", "rootfolder")
     folder = next((f for f in folders if f["path"].rstrip("/") == ROOT_FOLDER.rstrip("/")), None) if ROOT_FOLDER else None
@@ -210,7 +232,7 @@ def apply_artists(add, tag, monitor, unmonitor, tag_id):
                 qualityProfileId=folder["defaultQualityProfileId"],
                 metadataProfileId=folder["defaultMetadataProfileId"],
                 rootFolderPath=folder["path"], monitored=w,
-                monitorNewItems="all" if w else "none", tags=[tag_id],
+                monitorNewItems="all" if w else "none", tags=[tag_id, *sorted(owners.get(m, ()))],
                 addOptions={"monitor": "all" if w else "none", "searchForMissingAlbums": w})
             lidarr("POST", "artist", a)
         except (urllib.error.URLError, ValueError, KeyError) as e:
@@ -333,7 +355,7 @@ def main():
         sys.exit("missing env: LIDARR_API_KEY")
     if not PEOPLE:
         sys.exit("missing env: PEOPLE")
-    failures, names, top, liked_keys, people = [], {}, set(), set(), []
+    failures, names, top, liked_keys, people, keys_by_tag = [], {}, set(), set(), [], {}
     for p in PEOPLE:
         folder = os.path.join(EXPORTS_DIR, p["name"])
         plays, liked, followed = read_export(folder)
@@ -345,6 +367,9 @@ def main():
         for name in best + [a for a, _, _ in liked] + followed:
             names.setdefault(norm(name), name)
         top |= {norm(a) for a in best}
+        pid = tag_id_of(p["name"].lower(), create=True)
+        if pid is not None:
+            keys_by_tag.setdefault(pid, set()).update(norm(n) for n in best + [a for a, _, _ in liked] + followed)
         liked_keys |= {norm(a) for a, _, _ in liked}
         people.append((p, liked))
     artists = lidarr("GET", "artist")
@@ -357,8 +382,14 @@ def main():
     print(f"{len(names)} artists, {len(top)} top, {len(mbid)} mapped; add {len(add)}, tag {len(tag)}, "
           f"monitor {len(monitor)}, unmonitor {len(unmonitor)}, unmapped {len(unmapped)}" + (" (dry run)" if DRY_RUN else ""))
     if not DRY_RUN:
-        failures += apply_artists(add, tag, monitor, unmonitor, tag_id)
+        owners = person_tags(keys_by_tag, mbid)
+        failures += apply_artists(add, tag, monitor, unmonitor, tag_id, owners)
         artists = lidarr("GET", "artist")
+        for t, ids in tag_people(owners, artists).items():
+            try:
+                lidarr("PUT", "artist/editor", {"artistIds": ids, "tags": [t], "applyTags": "add"})
+            except urllib.error.URLError as e:
+                failures.append(f"person tag {t} on {len(ids)} artists: {e}")
     all_liked = [t for _, liked in people for t in liked]
     albums, switch_on, unmatched = plan_albums(all_liked, artists, lambda i: lidarr("GET", f"album?artistId={i}"))
     names_by_id = {a["id"]: a["artistName"] for a in artists}
@@ -429,6 +460,10 @@ def self_test():
     # union rule: dropped (8) and followed-only (3) stop; liked-only (6) stays; ex-top liked (7) resets; keep (5, 9) and by hand (10) untouched
     assert sorted(a["id"] for a in unmonitor) == [3, 7, 8], unmonitor
     assert unmapped == ["Unmapped"], unmapped
+
+    owners = person_tags({20: {"top", "liked"}, 21: {"liked", "unmapped"}}, mbid)
+    assert owners == {"m1": {20}, "m6": {20, 21}}, owners
+    assert tag_people(owners, [{"id": 6, "foreignArtistId": "m6", "tags": [7, 20]}, {"id": 10, "foreignArtistId": "m10", "tags": []}]) == {21: [6]}
 
     albums = {6: [{"id": 60, "title": "OK Computer (Remastered)", "monitored": False}, {"id": 61, "title": "Kid A", "monitored": False}]}
     lib = [{"id": 6, "artistName": "Radiohead", "monitored": False}]
