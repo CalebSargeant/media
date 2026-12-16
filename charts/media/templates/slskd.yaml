@@ -1,0 +1,138 @@
+{{- $app := .Values.slskd -}}
+{{- if $app.enabled }}
+{{- $secret := required "slskd.existingSecret is required" $app.existingSecret }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: slskd
+  namespace: {{ .Release.Namespace }}
+  {{- include "media.labels" (dict "app" $app) | nindent 2 }}
+spec:
+  ports:
+    - name: http
+      port: 5030
+      protocol: TCP
+      targetPort: 5030
+  selector:
+    app: slskd
+  type: ClusterIP
+---
+# Separate from the web UI's Service so only the peer port is reachable on the node.
+apiVersion: v1
+kind: Service
+metadata:
+  name: slskd-peer
+  namespace: {{ .Release.Namespace }}
+  {{- include "media.labels" (dict "app" $app) | nindent 2 }}
+spec:
+  # Keeps the peer's source address and stops kube-proxy forwarding to another node.
+  externalTrafficPolicy: Local
+  ports:
+    - name: soulseek
+      {{- with $app.service.listenNodePort }}
+      nodePort: {{ . }}
+      {{- end }}
+      port: {{ $app.listenPort }}
+      protocol: TCP
+      targetPort: {{ $app.listenPort }}
+  selector:
+    app: slskd
+  type: NodePort
+{{ include "media.claim" (dict "root" . "name" $app.persistence.claimName "vol" $app.persistence "owner" $app) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: slskd
+  namespace: {{ .Release.Namespace }}
+  {{- include "media.labels" (dict "app" $app) | nindent 2 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: slskd
+  # The config volume is ReadWriteOnce, so a rolling update's new pod could not attach it.
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      {{- include "media.podLabels" (dict "name" "slskd" "app" $app) | nindent 6 }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - env:
+            {{- include "media.lsioEnv" (dict "root" . "app" $app) | nindent 12 }}
+            - name: SLSKD_DOWNLOADS_DIR
+              value: {{ $app.downloadsDir | quote }}
+            - name: SLSKD_INCOMPLETE_DIR
+              value: {{ $app.incompleteDir | quote }}
+            - name: SLSKD_NO_HTTPS
+              value: "true"
+            - name: SLSKD_SLSK_LISTEN_PORT
+              value: {{ $app.listenPort | quote }}
+          envFrom:
+            - secretRef:
+                name: {{ $secret }}
+          image: {{ $app.image }}
+          {{- with $app.imagePullPolicy }}
+          imagePullPolicy: {{ . }}
+          {{- end }}
+          livenessProbe:
+            failureThreshold: 10
+            httpGet:
+              path: /health
+              port: 5030
+            periodSeconds: 30
+            timeoutSeconds: 10
+          name: slskd
+          ports:
+            - containerPort: 5030
+            - containerPort: {{ $app.listenPort }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5030
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            {{- toYaml $app.resources | nindent 12 }}
+          volumeMounts:
+            - mountPath: /app
+              name: slskd-data
+            - mountPath: /downloads
+              name: downloads
+      # slskd does not create custom download directories itself.
+      initContainers:
+        - command:
+            - mkdir
+            - -p
+            - {{ $app.downloadsDir }}
+            - {{ $app.incompleteDir }}
+          image: {{ .Values.seedConfig.image }}
+          name: mkdir
+          resources:
+            {{- toYaml .Values.seedConfig.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            runAsGroup: {{ .Values.pgid }}
+            runAsNonRoot: true
+            runAsUser: {{ .Values.puid }}
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - mountPath: /downloads
+              name: downloads
+      {{- include "media.placement" $app | nindent 6 }}
+      volumes:
+        - name: slskd-data
+          persistentVolumeClaim:
+            claimName: {{ $app.persistence.claimName }}
+        - name: downloads
+          persistentVolumeClaim:
+            claimName: downloads
+{{ include "media.ingresses" (dict "root" . "app" $app "service" "slskd" "port" 5030) }}
+{{- end }}

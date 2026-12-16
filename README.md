@@ -1,8 +1,8 @@
 # media
 
 Helm chart for a self-hosted media stack: Plex, Overseerr, Sonarr, Radarr, Lidarr,
-Bindery, Bazarr, Prowlarr, NZBHydra2, Spotweb, FlareSolverr, qBittorrent, SABnzbd, Recyclarr
-a job that drops titles you can already stream, and one that reads Spotify data
+Bindery, Bazarr, Prowlarr, NZBHydra2, Spotweb, FlareSolverr, qBittorrent, SABnzbd, slskd,
+Soularr, Recyclarr, a job that drops titles you can already stream, and one that reads Spotify data
 exports into Lidarr and Plex.
 
 ## Install
@@ -41,6 +41,8 @@ The chart creates no Secrets. Point it at ones you manage:
 | bindery | `apiKeySecret.name` | `api-key` (or `apiKeySecret.key`), read on first start only |
 | spotweb | `database.existingSecret` | `password` (or `database.passwordKey`) |
 | spotweb bridge | `bridge.radarr.existingSecret` | `RADARR_API_KEY` (or `bridge.radarr.apiKeyKey`) |
+| slskd | `existingSecret` | `SLSKD_SLSK_USERNAME`, `SLSKD_SLSK_PASSWORD`, `SLSKD_API_KEY`, optional `SLSKD_USERNAME`, `SLSKD_PASSWORD` |
+| soularr | `existingSecret` | `LIDARR_API_KEY`, `SLSKD_API_KEY` |
 | recyclarr | `existingSecret` | `SONARR_API_KEY`, `RADARR_API_KEY` |
 | spotifySync | `existingSecret` | `LIDARR_API_KEY`, optional `SLACK_BOT_TOKEN`, `PLEX_TOKEN`, `PLEX_TOKEN_<NAME>` |
 | streamingSync | `existingSecret` | `TMDB_API_KEY`, `RADARR_API_KEY`, `SONARR_API_KEY`, optional `SLACK_BOT_TOKEN` |
@@ -51,6 +53,12 @@ data" (Account data) in Spotify's privacy settings, unzips the archive into
 idempotent: it monitors each person's `topN` most played artists, the albums
 holding their liked songs, adds followed artists unmonitored and, with
 `playlist: true`, keeps a "<name> · Liked songs" playlist in Plex.
+
+slskd and Soularr add Soulseek as a music source for Lidarr. Soularr searches slskd
+for Lidarr's missing albums every `soularr.interval` seconds, preferring FLAC, and
+asks Lidarr to import each finished download from `slskd.downloadsDir` on the
+shared `downloads` volume. Forward `slskd.listenPort` (TCP) on the router to the
+node's `slskd.service.listenNodePort`, or peers cannot connect in.
 
 `seedConfigMap` on radarr, sonarr and prowlarr names a ConfigMap holding a
 `config.xml`, copied into `/config` on every start. The exportarr metrics sidecar

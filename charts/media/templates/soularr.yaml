@@ -1,0 +1,87 @@
+{{- $app := .Values.soularr -}}
+{{- if $app.enabled }}
+{{- $secret := required "soularr.existingSecret is required" $app.existingSecret }}
+{{- $config := required "soularr.config is required" $app.config }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: soularr-config
+  namespace: {{ .Release.Namespace }}
+  {{- include "media.labels" (dict "app" $app) | nindent 2 }}
+data:
+  {{- toYaml (dict "config.ini" $config) | nindent 2 }}
+{{ include "media.claim" (dict "root" . "name" $app.persistence.claimName "vol" $app.persistence "owner" $app) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: soularr
+  namespace: {{ .Release.Namespace }}
+  {{- include "media.labels" (dict "app" $app) | nindent 2 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: soularr
+  # The state volume is ReadWriteOnce, so a rolling update's new pod could not attach it.
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      annotations:
+        # config.ini is a subPath mount, which never sees ConfigMap updates.
+        checksum/config: {{ $config | sha256sum }}
+      {{- include "media.podLabels" (dict "name" "soularr" "app" $app) | nindent 6 }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - env:
+            {{- include "media.tzEnv" (dict "root" . "app" $app) | nindent 12 }}
+            - name: SCRIPT_INTERVAL
+              value: {{ $app.interval | quote }}
+            - name: WEBUI_ENABLED
+              value: "false"
+          envFrom:
+            - secretRef:
+                name: {{ $secret }}
+          image: {{ $app.image }}
+          {{- with $app.imagePullPolicy }}
+          imagePullPolicy: {{ . }}
+          {{- end }}
+          name: soularr
+          resources:
+            {{- toYaml $app.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - mountPath: /data
+              name: soularr-data
+            - mountPath: /data/config.ini
+              name: config
+              readOnly: true
+              subPath: config.ini
+            - mountPath: /downloads
+              name: downloads
+      {{- include "media.placement" $app | nindent 6 }}
+      securityContext:
+        fsGroup: {{ .Values.pgid }}
+        runAsGroup: {{ .Values.pgid }}
+        runAsNonRoot: true
+        runAsUser: {{ .Values.puid }}
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: soularr-data
+          persistentVolumeClaim:
+            claimName: {{ $app.persistence.claimName }}
+        - configMap:
+            name: soularr-config
+          name: config
+        - name: downloads
+          persistentVolumeClaim:
+            claimName: downloads
+{{- end }}
