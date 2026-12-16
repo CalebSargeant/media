@@ -58,6 +58,9 @@ add (no `spotify` tag) are never changed. Lidarr root folders named after each p
 (`…/caleb`, `…/tracey`) plus `…/shared` keep a person-tagged artist in its owner's
 folder, so a Plex music library per person (own folder + shared) holds only their
 music.
+`spotifySync.lidarr` keeps Lidarr's own settings in values: the quality profile
+used by every root folder, the delay profile and indexer priorities. Download
+clients, indexers and connections hold keys, so the job only checks they exist.
 
 slskd and Soularr add Soulseek as a music source for Lidarr. Soularr searches slskd
 for Lidarr's missing albums every `soularr.interval` seconds, preferring FLAC, and

@@ -20,6 +20,12 @@ that person (…/caleb), or in …/shared when several people have it, so each
 person's Plex library holds only their music. The run is idempotent, so it can
 run daily.
 
+LIDARR_SETTINGS (JSON) holds Lidarr's own settings, applied at the start of each
+run: a qualityProfile {name, allowed, cutoff} made the default of every rootFolder,
+the default delayProfile [{protocol, delay}] in order of preference, indexer
+priorities by name, and the download clients and connections that must exist
+(they hold keys, so they are checked, not created).
+
 Run with --self-test to check the parsing and planning without network access.
 """
 
@@ -42,6 +48,7 @@ ROOT_FOLDER = os.environ.get("ROOT_FOLDER", "")
 TAG = os.environ.get("TAG") or "spotify"
 KEEP_TAG = os.environ.get("KEEP_TAG") or "keep"
 DRY_RUN = (os.environ.get("DRY_RUN") or "true").lower() != "false"
+LIDARR_SETTINGS = json.loads(os.environ.get("LIDARR_SETTINGS") or "{}")
 SLACK_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")
 SLACK_CHANNEL = os.environ.get("SLACK_CHANNEL", "")
 PLEX_URL = os.environ.get("PLEX_URL", "http://plex.media.svc.cluster.local:32400").rstrip("/")
@@ -371,12 +378,90 @@ def slack(text, blocks=None):
         print(f"slack: {r.get('error')}")
 
 
+def quality_items(items, allowed):
+    """Pure: the profile's items with only the named groups or qualities allowed."""
+    out = json.loads(json.dumps(items))
+    for i in out:
+        on = (i.get("name") or i["quality"]["name"]) in allowed
+        i["allowed"] = on
+        for j in i.get("items", []):
+            j["allowed"] = on
+    return out
+
+
+def item_id(items, name):
+    return next(i.get("id") or i["quality"]["id"] for i in items if (i.get("name") or i["quality"]["name"]) == name)
+
+
+def delay_items(items, wanted):
+    """Pure: delay items reordered and timed as wanted [{protocol, delay}]."""
+    by = {i["name"].lower(): dict(i) for i in items}
+    out = []
+    for w in wanted:
+        i = by.pop(w["protocol"].lower())
+        i.update(delay=int(w.get("delay", 0)), allowed=True)
+        out.append(i)
+    return out + list(by.values())
+
+
+def apply_settings(cfg):
+    """Brings Lidarr in line with LIDARR_SETTINGS. Returns failures."""
+    failures = []
+    qp = cfg.get("qualityProfile")
+    pid = None
+    if qp:
+        profiles = lidarr("GET", "qualityprofile")
+        cur = next((x for x in profiles if x["name"] == qp["name"]), None)
+        base = cur or {k: v for k, v in profiles[0].items() if k != "id"}
+        items = quality_items(base["items"], set(qp["allowed"]))
+        body = dict(base, name=qp["name"], items=items, upgradeAllowed=True, cutoff=item_id(items, qp["cutoff"]))
+        if cur is None:
+            pid = lidarr("POST", "qualityprofile", body)["id"]
+        else:
+            pid = cur["id"]
+            if (cur["items"], cur["cutoff"], cur["upgradeAllowed"]) != (body["items"], body["cutoff"], True):
+                lidarr("PUT", f"qualityprofile/{pid}", body)
+    folders = lidarr("GET", "rootfolder")
+    meta = folders[0]["defaultMetadataProfileId"] if folders else 1
+    for path in cfg.get("rootFolders", []):
+        f = next((x for x in folders if x["path"].rstrip("/") == path.rstrip("/")), None)
+        try:
+            if f is None:
+                lidarr("POST", "rootfolder", {"name": os.path.basename(path.rstrip("/")).title(), "path": path,
+                                              "defaultQualityProfileId": pid or 1, "defaultMetadataProfileId": meta,
+                                              "defaultMonitorOption": "all", "defaultNewItemMonitorOption": "all", "defaultTags": []})
+            elif pid and f["defaultQualityProfileId"] != pid:
+                lidarr("PUT", f"rootfolder/{f['id']}", dict(f, defaultQualityProfileId=pid))
+        except urllib.error.URLError as e:
+            failures.append(f"root folder {path} (the folder must exist and be writable by Lidarr): {e}")
+    if cfg.get("delayProfile"):
+        d = next(x for x in lidarr("GET", "delayprofile") if not x["tags"])
+        items = delay_items(d["items"], cfg["delayProfile"])
+        if items != d["items"]:
+            lidarr("PUT", f"delayprofile/{d['id']}", dict(d, items=items))
+    want = cfg.get("indexerPriority", {})
+    have = set()
+    for i in lidarr("GET", "indexer"):
+        have.add(i["name"])
+        if i["name"] in want and i["priority"] != want[i["name"]]:
+            lidarr("PUT", f"indexer/{i['id']}", dict(i, priority=want[i["name"]]))
+    missing = [n for n in want if n not in have]
+    for path, names in (("downloadclient", cfg.get("downloadClients", [])), ("notification", cfg.get("connections", []))):
+        have = {x["name"] for x in lidarr("GET", path)}
+        missing += [n for n in names if n not in have]
+    if missing:
+        failures.append(f"missing in Lidarr: {', '.join(missing)}")
+    return failures
+
+
 def main():
     if not LIDARR_KEY:
         sys.exit("missing env: LIDARR_API_KEY")
     if not PEOPLE:
         sys.exit("missing env: PEOPLE")
     failures, names, top, liked_keys, people, keys_by_tag, labels = [], {}, set(), set(), [], {}, {}
+    if LIDARR_SETTINGS and not DRY_RUN:
+        failures += apply_settings(LIDARR_SETTINGS)
     for p in PEOPLE:
         folder = os.path.join(EXPORTS_DIR, p["name"])
         plays, liked, followed = read_export(folder)
@@ -500,6 +585,14 @@ def self_test():
                        {"id": 3, "tags": [21], "rootFolderPath": "/music"}, {"id": 4, "tags": [], "rootFolderPath": "/music"}],
                       {20: "caleb", 21: "tracey"}, folders)
     assert moved == {"/music/shared": [2], "/music/tracey/": [3]}, moved
+
+    q = [{"quality": {"id": 0, "name": "Unknown"}, "allowed": True}, {"name": "Lossless", "id": 1005, "allowed": False,
+         "items": [{"quality": {"id": 6, "name": "FLAC"}, "allowed": False}]}]
+    q2 = quality_items(q, {"Lossless"})
+    assert [i["allowed"] for i in q2] == [False, True] and q2[1]["items"][0]["allowed"] and not q[1]["allowed"]
+    assert item_id(q2, "Lossless") == 1005 and item_id(q2, "Unknown") == 0
+    d = [{"name": "Torrent", "protocol": "T", "allowed": True, "delay": 0}, {"name": "Usenet", "protocol": "U", "allowed": True, "delay": 0}]
+    assert [(i["name"], i["delay"]) for i in delay_items(d, [{"protocol": "usenet"}, {"protocol": "torrent", "delay": 30}])] == [("Usenet", 0), ("Torrent", 30)]
 
     albums = {6: [{"id": 60, "title": "OK Computer (Remastered)", "monitored": False}, {"id": 61, "title": "Kid A", "monitored": False}]}
     lib = [{"id": 6, "artistName": "Radiohead", "monitored": False}]
