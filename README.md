@@ -2,8 +2,9 @@
 
 Helm chart for a self-hosted media stack: Plex, Overseerr, Sonarr, Radarr, Lidarr,
 Bindery, Bazarr, Prowlarr, NZBHydra2, Spotweb, FlareSolverr, qBittorrent, SABnzbd, slskd,
-Soularr, Recyclarr, a job that drops titles you can already stream, and one that reads Spotify data
-exports into Lidarr and Plex.
+Soularr, Recyclarr, a job that drops titles you can already stream, one that reads Spotify data
+exports into Lidarr and Plex, and a service that serves Radarr and Sonarr import lists
+built from TMDb rules.
 
 ## Install
 
@@ -46,6 +47,7 @@ The chart creates no Secrets. Point it at ones you manage:
 | recyclarr | `existingSecret` | `SONARR_API_KEY`, `RADARR_API_KEY` |
 | spotifySync | `existingSecret` | `LIDARR_API_KEY`, optional `SLACK_BOT_TOKEN`, `PLEX_TOKEN`, `PLEX_TOKEN_<NAME>` |
 | streamingSync | `existingSecret` | `TMDB_API_KEY`, `RADARR_API_KEY`, `SONARR_API_KEY`, optional `SLACK_BOT_TOKEN` |
+| importLists | `existingSecret` | `TMDB_API_KEY` |
 
 spotifySync works with free Spotify accounts. Each person requests "Download your
 data" (Account data) in Spotify's privacy settings, unzips the archive into
@@ -59,6 +61,13 @@ for Lidarr's missing albums every `soularr.interval` seconds, preferring FLAC, a
 asks Lidarr to import each finished download from `slskd.downloadsDir` on the
 shared `downloads` volume. Forward `slskd.listenPort` (TCP) on the router to the
 node's `slskd.service.listenNodePort`, or peers cannot connect in.
+
+importLists serves each list in `importLists.lists` at
+`http://import-lists.<namespace>:8080/<name>`: point a Radarr "Custom Lists" or Sonarr
+"Custom List" import list at it. A list is a TMDb discover query and/or a seed list
+(served as is, plus the seeds' TMDb recommendations), narrowed by local filters such as
+certifications and excluded keywords. Lists are rebuilt every `refreshHours`; one that
+has not been built yet answers 503, so Radarr and Sonarr never read it as empty.
 
 `seedConfigMap` on radarr, sonarr and prowlarr names a ConfigMap holding a
 `config.xml`, copied into `/config` on every start. The exportarr metrics sidecar

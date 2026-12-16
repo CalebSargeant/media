@@ -29,6 +29,7 @@ jobs:
           python3 charts/media/files/dvd-flatten.py --self-test
           python3 charts/media/files/sync.py --self-test
           python3 charts/media/files/spotify-sync.py --self-test
+          python3 charts/media/files/import-lists.py --self-test
 
       - name: Lint with defaults (every app off)
         run: helm lint charts/media

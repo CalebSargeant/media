@@ -1,0 +1,99 @@
+{{- $app := .Values.importLists -}}
+{{- if $app.enabled }}
+{{- $secret := required "importLists.existingSecret is required" $app.existingSecret }}
+{{- if not $app.lists }}{{ fail "importLists.lists is required" }}{{ end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: import-lists-script
+  namespace: {{ .Release.Namespace }}
+  {{- include "media.labels" (dict "app" $app) | nindent 2 }}
+data:
+  {{- toYaml (dict "import-lists.py" (.Files.Get "files/import-lists.py")) | nindent 2 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: import-lists
+  namespace: {{ .Release.Namespace }}
+  {{- include "media.labels" (dict "app" $app) | nindent 2 }}
+spec:
+  ports:
+    - name: http
+      port: {{ $app.port }}
+      targetPort: http
+  selector:
+    app: import-lists
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: import-lists
+  namespace: {{ .Release.Namespace }}
+  {{- include "media.labels" (dict "app" $app) | nindent 2 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: import-lists
+  template:
+    metadata:
+      {{- include "media.podLabels" (dict "name" "import-lists" "app" $app) | nindent 6 }}
+      annotations:
+        # The script is read once at start, so a new one needs a new pod.
+        checksum/script: {{ .Files.Get "files/import-lists.py" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - command:
+            - python3
+            - /app/import-lists.py
+          env:
+            - name: PORT
+              value: {{ $app.port | quote }}
+            - name: REFRESH_HOURS
+              value: {{ $app.refreshHours | quote }}
+            - name: LISTS
+              value: {{ toJson $app.lists | quote }}
+            - name: TMDB_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: TMDB_API_KEY
+                  name: {{ $secret }}
+          image: {{ $app.image }}
+          name: import-lists
+          ports:
+            - containerPort: {{ $app.port }}
+              name: http
+          # Ready once every list has been built (or failed) once: a rollout keeps the old pod
+          # serving until then.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          resources:
+            {{- toYaml $app.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsGroup: 1000
+            runAsNonRoot: true
+            runAsUser: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - mountPath: /app
+              name: script
+              readOnly: true
+      {{- include "media.placement" $app | nindent 6 }}
+      volumes:
+        - configMap:
+            name: import-lists-script
+          name: script
+{{- end }}
