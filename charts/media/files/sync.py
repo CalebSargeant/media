@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Daily media run: monitor and search again any title tagged auto-streaming, search a
-rotating slice of the missing backlog, and post a digest of downloads, stuck items and
-changes to Slack.
+"""Daily media run: delete, with their files, titles an import list added that are now on
+no list, monitor and search again any title tagged auto-streaming, search a rotating slice
+of the missing backlog, and post a digest of downloads, stuck items and changes to Slack.
+
+A title counts as list-added when it carries one of LIST_TAGS (set them on the import
+lists, which tag what they add). It is kept when it is on any enabled import list, tagged
+keep, or (a film) part of a collection; when any list can't be read, nothing is deleted.
 
 Run with --self-test to check the digest rendering and the search rotation offline.
 """
@@ -15,6 +19,10 @@ DRY_RUN     = os.environ.get("DRY_RUN", "true").lower() != "false"
 AUTO_TAG    = os.environ.get("AUTO_TAG", "auto-streaming").lower()
 LIST_MAX    = int(os.environ.get("LIST_MAX", "30"))  # titles per Slack list before "…and N more"
 SEARCH_LIMIT = int(os.environ.get("SEARCH_LIMIT", "10"))  # missing titles searched per app per day; 0 = off
+LIST_TAGS   = {t.strip().lower() for t in os.environ.get("LIST_TAGS", "").split(",") if t.strip()}  # empty = no deletes
+MAX_DELETE  = int(os.environ.get("MAX_DELETE", "20"))  # more off-list titles than this in a run: delete none
+KEEP_TAG    = "keep"
+LIST_FIELD  = {"RadarrListImport": "url", "CustomImport": "baseUrl"}  # the URL setting of each list type
 SLACK_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")
 SLACK_CHAN  = os.environ.get("SLACK_CHANNEL", "")
 
@@ -89,6 +97,45 @@ def apply(app, res, auto_id, entries, action):
             print("  ! %s %s failed: %s" % (action.__name__, label(it), e))
             failed.append((it, str(e)))
     return done, failed
+
+def ids(it, tmdb):
+    return {(k, v) for k, v in (("tmdb", tmdb), ("imdb", it.get("imdbId") or it.get("imdb_id")),
+                                ("tvdb", it.get("tvdbId"))) if v}
+
+def list_ids(app):
+    """Every id on the app's enabled import lists. Raises when one can't be read."""
+    out = set()
+    for lst in arr(app, "GET", "importlist") or []:
+        if not lst.get("enabled", lst.get("enableAutomaticAdd")):
+            continue
+        url = next((f.get("value") for f in lst.get("fields", []) if f["name"] == LIST_FIELD.get(lst["implementation"])), None)
+        items = http("GET", url) if url else None
+        if not isinstance(items, list) or not items:
+            raise ApiError("list %s: not a URL list, or empty" % lst["name"])
+        for it in items:
+            out |= ids(it, it.get("tmdbId") or (it.get("id") if app == "radarr" else None))
+    return out
+
+def remove(app, res, _, it):
+    arr(app, "DELETE", "%s/%s" % (res, it["id"]),
+        params={"deleteFiles": "true", "addImportExclusion" if app == "radarr" else "addImportListExclusion": "false"})
+
+def cleanup(app):
+    if not LIST_TAGS:
+        return None
+    res = "movie" if app == "radarr" else "series"
+    on_lists = list_ids(app)
+    tags = {t["label"].lower(): t["id"] for t in arr(app, "GET", "tag") or []}
+    ours, keep = {tags[t] for t in LIST_TAGS if t in tags}, tags.get(KEEP_TAG)
+    gone = [(it, None) for it in arr(app, "GET", res) or []
+            if ours & set(it.get("tags", [])) and keep not in it.get("tags", []) and not it.get("collection")
+            and not ids(it, it.get("tmdbId")) & on_lists]
+    if len(gone) > MAX_DELETE:
+        print("  %s: %d titles off every list, over %d: deleting none" % (app, len(gone), MAX_DELETE))
+        return {"removed": [], "failed": [], "held": len(gone)}
+    removed, failed = apply(app, res, None, gone, remove)
+    print("  %s: deleted %d off every list, failed %d" % (app, len(removed), len(failed)))
+    return {"removed": removed, "failed": failed, "held": 0}
 
 def slack_escape(s):
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -213,6 +260,15 @@ def render(report, today):
         blocks.append(section("Downloaded", down))
     look = [slack_escape(a) for app in ("radarr", "sonarr") for a in report.get(app, {}).get("attention", [])]
     look += ["%s: ERROR %s" % (app, slack_escape(e)) for app, e in report.get("errors", [])]
+    gone = []
+    for app in ("radarr", "sonarr"):
+        c = report.get(app, {}).get("cleaned")
+        if not c:
+            continue
+        if c["held"]:
+            look.append("%s: %d list titles are off every list, more than %d: deleted none" % (app, c["held"], MAX_DELETE))
+        gone += title_lines("-", c["removed"], lambda _: "")
+        gone += title_lines("⚠️ not deleted:", c["failed"], lambda err: " · " + slack_escape(err))
     if look:
         blocks.append(section("Needs a look", look[:LIST_MAX] + (["…and %d more" % (len(look) - LIST_MAX)] if len(look) > LIST_MAX else [])))
     miss = []
@@ -233,7 +289,10 @@ def render(report, today):
     if back:
         verb = "would monitor" if DRY_RUN else "monitored"
         blocks.append(section("Back from streaming · %s and searched again" % verb, back))
-    worth = bool(down or look or back)
+    if gone:
+        verb = "would delete" if DRY_RUN else "deleted"
+        blocks.append(section("Off every list · %s with files" % verb, gone))
+    worth = bool(down or look or back or gone)
     text = "%s: %d downloaded, %d need a look" % (head, len(down), len(look))
     return worth, text, blocks
 
@@ -254,9 +313,15 @@ def main():
     day = int(time.time() // 86400)
     report = {"errors": []}
     for app in ("radarr", "sonarr"):
+        cleaned = None
+        try:
+            cleaned = cleanup(app)
+        except Exception as e:
+            print("  !! %s list cleanup skipped: %s" % (app, e))
+            report["errors"].append((app, "list cleanup skipped: %s" % e))
         try:
             items, restored = restore(app)
-            report[app] = dict(collect(app, items, day), restored=restored)
+            report[app] = dict(collect(app, items, day), restored=restored, cleaned=cleaned)
         except Exception as e:
             print("  !! %s failed: %s" % (app, e))
             report["errors"].append((app, str(e)))
@@ -328,6 +393,54 @@ def self_test():
     put, cmd = calls[2:]
     assert put[:2] == ("PUT", "movie/1") and put[2]["monitored"] is True and put[2]["tags"] == [4]
     assert cmd == ("POST", "command", {"name": "MoviesSearch", "movieIds": [1]})
+
+    # List cleanup: only list-tagged titles on no enabled list go, never keep-tagged or collection films.
+    lists = {"radarr": [{"name": "good", "implementation": "RadarrListImport", "enabled": True, "fields": [{"name": "url", "value": "u1"}]},
+                        {"name": "off", "implementation": "RadarrListImport", "enabled": False, "fields": [{"name": "url", "value": "u2"}]}],
+             "sonarr": [{"name": "series", "implementation": "CustomImport", "enableAutomaticAdd": True, "fields": [{"name": "baseUrl", "value": "u3"}]}]}
+    served = {"u1": [{"id": 10, "imdb_id": "tt10"}, {"id": 11}], "u2": [{"id": 99}], "u3": [{"title": "Bluey", "tvdbId": 5}]}
+    library = {"movie": [{"id": 1, "title": "Gone", "tmdbId": 99, "imdbId": "tt99", "tags": [1]},
+                         {"id": 2, "title": "On by TMDb id", "tmdbId": 10, "tags": [1]},
+                         {"id": 3, "title": "On by IMDb id", "tmdbId": 55, "imdbId": "tt10", "tags": [1]},
+                         {"id": 4, "title": "Kept", "tmdbId": 98, "tags": [1, 2]},
+                         {"id": 5, "title": "In a collection", "tmdbId": 97, "tags": [1], "collection": {"tmdbId": 8}},
+                         {"id": 6, "title": "Added by hand", "tmdbId": 96, "tags": [3]}],
+               "series": [{"id": 8, "title": "Bluey", "tvdbId": 5, "tags": [1]}, {"id": 9, "title": "Gone", "tvdbId": 6, "imdbId": "", "tags": [1]}]}
+    deletes = []
+    def fake_arr(app, method, path, params=None, body=None):
+        if method == "DELETE":
+            deletes.append((app, path, params))
+            return None
+        return {"tag": [{"id": 1, "label": "List"}, {"id": 2, "label": "keep"}, {"id": 3, "label": "kids"}],
+                "importlist": lists[app]}.get(path, library.get(path))
+    global http, LIST_TAGS, MAX_DELETE
+    real_http, real_tags, real_max = http, LIST_TAGS, MAX_DELETE
+    arr, http, LIST_TAGS, MAX_DELETE = fake_arr, lambda method, url, *a, **k: served[url], {"list"}, 5
+    try:
+        r = cleanup("radarr")
+        assert [label(it) for it, _ in r["removed"]] == ["Gone"] and not r["failed"] and not r["held"]
+        assert deletes == [("radarr", "movie/1", {"deleteFiles": "true", "addImportExclusion": "false"})]
+        r = cleanup("sonarr")
+        assert [it["id"] for it, _ in r["removed"]] == [9]
+        assert deletes[-1] == ("sonarr", "series/9", {"deleteFiles": "true", "addImportListExclusion": "false"})
+        MAX_DELETE = 0
+        assert cleanup("radarr") == {"removed": [], "failed": [], "held": 1} and len(deletes) == 2
+        served["u1"] = []
+        try:
+            cleanup("radarr")
+            raise AssertionError("cleaned up with an empty list")
+        except ApiError:
+            pass
+        LIST_TAGS = set()
+        assert cleanup("radarr") is None
+    finally:
+        arr, http, LIST_TAGS, MAX_DELETE = real, real_http, real_tags, real_max
+    tidy = {"sonarr": {"downloaded": [], "attention": [], "cleaned": {"removed": [({"title": "Trying"}, None)], "failed": [], "held": 0}},
+            "radarr": {"downloaded": [], "attention": [], "cleaned": {"removed": [], "failed": [], "held": 30}}, "errors": []}
+    worth, _, blocks = render(tidy, datetime.date(2026, 12, 16))
+    assert worth and [b["text"]["text"] for b in blocks[1:]] == [
+        "*Needs a look*\nradarr: 30 list titles are off every list, more than %d: deleted none" % MAX_DELETE,
+        "*Off every list · deleted with files*\n- Trying"]
     if "-v" in sys.argv:
         print(json.dumps({"text": text, "blocks": blocks}, ensure_ascii=False, indent=1))
     print("self-test passed")
