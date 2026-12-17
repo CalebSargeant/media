@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rule-based Radarr and Sonarr import lists, built from TMDb.
+"""Rule-based Radarr and Sonarr import lists, built from TMDb and IMDb.
 
 Each list in LISTS (JSON) is rebuilt every REFRESH_HOURS and served at /<name>:
 
@@ -10,21 +10,27 @@ Each list in LISTS (JSON) is rebuilt every REFRESH_HOURS and served at /<name>:
 
 A list is the union of
   discover:  one TMDb /discover query, its parameters sent as TMDb names them;
+  imdb:      IMDb titles of the list's kind that meet its IMDb rating, votes and year
+             rules, with any of `genres` (IMDb's names) when given, found on TMDb by id;
   seedsUrl:  a list in the shape above, served as part of this one as it is, whose
              titles' TMDb recommendations are candidates too;
 minus candidates that fail `filter` (seeds never do), sorted by `sort` (rating, votes,
 popularity or year, highest first) and capped at `limit` titles beyond the seeds.
 
 Filter keys: genres (any of), excludeGenres, minRating, maxRating, minVotes (TMDb
-votes), minYear, maxYear, languages (original language), exclude (TMDb ids),
-excludeKeywords (TMDb keyword ids) and certifications ({country: [allowed]}: at least
-one of the countries rates the title, and each one that does rates it as allowed).
+votes), minYear, maxYear, languages and excludeLanguages (original language),
+spokenLanguages (any of), exclude (TMDb ids), excludeKeywords (TMDb keyword ids),
+certifications ({country: [allowed]}: at least one of the countries rates the title,
+and each one that does rates it as allowed), and minImdbRating, maxImdbRating,
+minImdbVotes and excludeImdbGenres (from IMDb's daily datasets; minImdbVotes is
+required with them or with imdb, and is at least IMDB_MIN_VOTES).
 
 A list that fails to build keeps serving its last good copy. One not built yet answers
 503, which Radarr and Sonarr count as a failed fetch, never as an empty list.
 
 Run with --self-test to check the filters and the list building offline.
 """
+import gzip
 import json
 import os
 import re
@@ -34,22 +40,33 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TMDB = "https://api.themoviedb.org/3"
 TMDB_KEY = os.environ.get("TMDB_API_KEY", "")
+IMDB = "https://datasets.imdbws.com"
+IMDB_MIN_VOTES = 1000  # titles with fewer votes aren't kept, which keeps memory small
+IMDB_TYPES = {"movie": {"movie", "tvMovie", "video"}, "tv": {"tvSeries", "tvMiniSeries"}}
 LISTS = json.loads(os.environ.get("LISTS") or "[]")
 PORT = int(os.environ.get("PORT", "8080"))
 REFRESH_HOURS = float(os.environ.get("REFRESH_HOURS", "24"))
 CACHE_DAYS = 7  # details (ids, certifications, keywords) barely change
-GAP = 0.05  # seconds between TMDb requests, well under its rate limit
-MAX_PAGES = 100  # discover pages per list (20 titles each)
+GAP = 0.05  # seconds between TMDb requests across all threads, well under its rate limit
+WORKERS = 8
+MAX_PAGES = 500  # discover pages per list (20 titles each), TMDb's own cap
+IMDB_KEYS = {"minImdbRating", "maxImdbRating", "minImdbVotes", "excludeImdbGenres"}
 FILTER_KEYS = {"genres", "excludeGenres", "minRating", "maxRating", "minVotes", "minYear", "maxYear",
-               "languages", "exclude", "excludeKeywords", "certifications"}
+               "languages", "excludeLanguages", "spokenLanguages", "exclude", "excludeKeywords",
+               "certifications"} | IMDB_KEYS
 SORT_KEYS = {"rating", "votes", "popularity", "year"}
 APPEND = {"movie": "release_dates,keywords", "tv": "external_ids,content_ratings,keywords"}
 
 _last = [0.0]
+_lock = threading.Lock()
+_pool = ThreadPoolExecutor(WORKERS)
+_imdb = {}  # IMDb id -> (rating, votes, type, year, genres)
+_found = {}  # IMDb id -> TMDb search result, or None
 _details = {}
 _tvdb = {}
 _built = {}  # name -> {"at", "titles", "error"}
@@ -69,8 +86,9 @@ def tmdb(path, **params):
     params = {k: str(v).lower() if isinstance(v, bool) else v for k, v in params.items()}
     url = "%s%s?%s" % (TMDB, path, urllib.parse.urlencode(dict(params, api_key=TMDB_KEY)))
     for attempt in range(4):
-        time.sleep(max(0.0, _last[0] + GAP - time.monotonic()))
-        _last[0] = time.monotonic()
+        with _lock:
+            slot = _last[0] = max(time.monotonic(), _last[0] + GAP)
+        time.sleep(max(0.0, slot - time.monotonic()))
         try:
             return get_json(url)
         except urllib.error.HTTPError as e:
@@ -83,6 +101,43 @@ def tmdb(path, **params):
             if attempt == 3:
                 raise RuntimeError("TMDb %s: %s" % (path, getattr(e, "reason", e))) from None
             time.sleep(2 ** attempt)
+
+
+def imdb_lines(name):
+    with urllib.request.urlopen(f"{IMDB}/{name}.tsv.gz", timeout=600) as r, gzip.open(r, "rt", encoding="utf-8") as f:
+        next(f)
+        yield from f
+
+
+def load_imdb():
+    rated = {}
+    for line in imdb_lines("title.ratings"):
+        tid, rating, votes = line.rstrip("\n").split("\t")
+        if int(votes) >= IMDB_MIN_VOTES:
+            rated[tid] = (float(rating), int(votes))
+    out, genre_sets = {}, {}
+    for line in imdb_lines("title.basics"):
+        tid = line[:line.find("\t")]
+        if tid in rated:
+            row = line.rstrip("\n").split("\t")
+            genres = genre_sets.setdefault(row[8], frozenset(row[8].split(",")) - {"\\N"})
+            out[tid] = rated.pop(tid) + (sys.intern(row[1]), int(row[5]) if row[5].isdigit() else 0, genres)
+    return out
+
+
+def imdb_titles(kind, f, genres):
+    lo, hi, votes = f.get("minImdbRating", 0), f.get("maxImdbRating", 10), f.get("minImdbVotes", 0)
+    first, last = f.get("minYear", 0), f.get("maxYear", 9999)
+    return [tid for tid, (rating, n, typ, year, g) in _imdb.items()
+            if typ in IMDB_TYPES[kind] and lo <= rating <= hi and n >= votes and first <= year <= last
+            and (not genres or g & set(genres))]
+
+
+def from_imdb(kind, tid):
+    if tid not in _found:
+        res = tmdb(f"/find/{tid}", external_source="imdb_id")
+        _found[tid] = (res.get("movie_results" if kind == "movie" else "tv_results") or [None])[0]
+    return _found[tid]
 
 
 def card(r):
@@ -109,7 +164,8 @@ def slim(kind, d):
         keywords = (d.get("keywords") or {}).get("results") or []
         ext = d.get("external_ids") or {}
         out.update(imdb=ext.get("imdb_id") or None, tvdb=ext.get("tvdb_id") or None)
-    out.update(certs={k: v for k, v in certs.items() if v}, keywords={k["id"] for k in keywords})
+    out.update(certs={k: v for k, v in certs.items() if v}, keywords={k["id"] for k in keywords},
+               spoken={x["iso_639_1"] for x in d.get("spoken_languages") or []})
     return out
 
 
@@ -138,12 +194,22 @@ def passes(f, it):
         return False
     if f.get("languages") and it["language"] not in f["languages"]:
         return False
+    if it["language"] in (f.get("excludeLanguages") or []):
+        return False
     if it["id"] in (f.get("exclude") or []):
         return False
     if "certs" not in it:
         return True
     if it["keywords"] & set(f.get("excludeKeywords") or []):
         return False
+    if f.get("spokenLanguages") and not it["spoken"] & set(f["spokenLanguages"]):
+        return False
+    if IMDB_KEYS & set(f):
+        rating, votes, _, _, genres = _imdb.get(it["imdb"]) or (0, 0, "", 0, frozenset())
+        if votes < f.get("minImdbVotes", 0) or not f.get("minImdbRating", 0) <= rating <= f.get("maxImdbRating", 10):
+            return False
+        if genres & set(f.get("excludeImdbGenres") or []):
+            return False
     allowed = f.get("certifications")
     if allowed:
         rated = {c: set(it["certs"][c]) for c in allowed if it["certs"].get(c)}
@@ -169,19 +235,19 @@ def seed_tmdb_id(kind, seed):
 
 
 def discover(kind, params):
-    out, page = [], 1
-    while True:
-        res = tmdb(f"/discover/{kind}", **dict(params, page=page))
-        out += res.get("results") or []
-        if page >= min(res.get("total_pages") or 0, MAX_PAGES):
-            if (res.get("total_pages") or 0) > MAX_PAGES:
-                print("  discover capped at %d of %d pages" % (MAX_PAGES, res["total_pages"]), file=sys.stderr)
-            return out
-        page += 1
+    def page(n):
+        return tmdb(f"/discover/{kind}", **dict(params, page=n))
+    first = page(1)
+    total = first.get("total_pages") or 0
+    if total > MAX_PAGES:
+        print("  discover capped at %d of %d pages" % (MAX_PAGES, total), file=sys.stderr)
+    return [r for res in [first, *_pool.map(page, range(2, min(total, MAX_PAGES) + 1))] for r in res.get("results") or []]
 
 
 def build(lst):
     kind, f = lst["kind"], lst.get("filter") or {}
+    if (IMDB_KEYS & set(f) or "imdb" in lst) and not _imdb:
+        raise RuntimeError("no IMDb data loaded")
     seeds = get_json(lst["seedsUrl"]) if lst.get("seedsUrl") else []
     ids = []
     for s in seeds:
@@ -192,6 +258,9 @@ def build(lst):
             print("  %s: no TMDb match for seed %s, listed without recommendations" % (lst["name"], s.get("title") or s),
                   file=sys.stderr)
     found = discover(kind, lst["discover"]) if lst.get("discover") is not None else []
+    if "imdb" in lst:
+        tids = imdb_titles(kind, f, (lst["imdb"] or {}).get("genres"))
+        found += [r for r in _pool.map(lambda t: from_imdb(kind, t), tids) if r]
     for sid in dict.fromkeys(ids):
         try:
             found += tmdb(f"/{kind}/{sid}/recommendations").get("results") or []
@@ -204,6 +273,8 @@ def build(lst):
             cands.append(c)
     if lst.get("sort"):
         cands.sort(key=lambda c: c[lst["sort"]], reverse=True)
+    if not lst.get("limit"):
+        list(_pool.map(lambda c: details(kind, c["id"]), cands))  # fetch in parallel; the loop reads the cache
     added = 0
     for c in cands:
         if lst.get("limit") and added >= lst["limit"]:
@@ -224,17 +295,27 @@ def problems(lists):
         names.add(name)
         if lst.get("kind") not in ("movie", "tv"):
             out.append("%s: kind must be movie or tv" % name)
-        if lst.get("discover") is None and not lst.get("seedsUrl"):
-            out.append("%s: needs discover or seedsUrl" % name)
-        unknown = set(lst.get("filter") or {}) - FILTER_KEYS
+        if lst.get("discover") is None and not lst.get("seedsUrl") and "imdb" not in lst:
+            out.append("%s: needs discover, imdb or seedsUrl" % name)
+        f = lst.get("filter") or {}
+        unknown = set(f) - FILTER_KEYS
         if unknown:
             out.append("%s: unknown filter keys %s" % (name, sorted(unknown)))
+        if (IMDB_KEYS & set(f) or "imdb" in lst) and f.get("minImdbVotes", 0) < IMDB_MIN_VOTES:
+            out.append("%s: IMDb rules need minImdbVotes of at least %d" % (name, IMDB_MIN_VOTES))
         if lst.get("sort") and lst["sort"] not in SORT_KEYS:
             out.append("%s: sort must be one of %s" % (name, sorted(SORT_KEYS)))
     return out
 
 
 def build_all():
+    global _imdb
+    if any(IMDB_KEYS & set(lst.get("filter") or {}) or "imdb" in lst for lst in LISTS):
+        try:
+            _imdb = load_imdb()
+            print("IMDb: %d titles" % len(_imdb), file=sys.stderr)
+        except Exception as e:
+            print("IMDb: %s, keeping the last copy" % e, file=sys.stderr)
     for lst in LISTS:
         started = time.time()
         try:
@@ -300,6 +381,7 @@ def self_test():
     assert passes({"minYear": 2014, "maxYear": 2014}, it) and not passes({"minYear": 2015}, it)
     assert not passes({"maxYear": 2013}, it)
     assert passes({"languages": ["en", "nl"]}, it) and not passes({"languages": ["nl"]}, it)
+    assert passes({"excludeLanguages": ["ko"]}, it) and not passes({"excludeLanguages": ["ko", "en"]}, it)
     assert not passes({"exclude": [1]}, it)
     kids = {"certifications": {"US": ["G", "PG"], "NL": ["AL", "6"]}, "excludeKeywords": [99]}
     assert passes(kids, it)  # no details yet: certifications wait for them
@@ -310,6 +392,17 @@ def self_test():
     assert not passes(kids, dict(it, certs={"GB": ["U"]}, keywords=set()))  # rated by neither
     assert not passes(kids, dict(it, certs={"US": ["G"]}, keywords={99}))
     assert passes({"certifications": {"NL": ["AL", 6]}}, dict(it, certs={"NL": ["6"]}, keywords=set()))
+    global _imdb
+    _imdb = {"tt1": (7.0, 12000, "movie", 2014, frozenset({"Comedy", "Family"}))}
+    good = {"minImdbRating": 7.0, "minImdbVotes": 10000}
+    rated = dict(it, certs={}, keywords=set(), imdb="tt1", spoken={"en", "es"})
+    assert passes(good, it) and passes(good, rated)  # no details yet: IMDb waits for them
+    assert not passes(dict(good, minImdbRating=7.1), rated) and not passes(dict(good, minImdbVotes=12001), rated)
+    assert not passes({"maxImdbRating": 6.9, "minImdbVotes": 1000}, rated)
+    assert not passes(good, dict(rated, imdb=None)) and not passes(good, dict(rated, imdb="tt2"))
+    assert passes(dict(good, excludeImdbGenres=["Romance"]), rated)
+    assert not passes(dict(good, excludeImdbGenres=["Romance", "Family"]), rated)
+    assert passes({"spokenLanguages": ["en"]}, rated) and not passes({"spokenLanguages": ["fr"]}, rated)
 
     m = slim("movie", dict(movie, genre_ids=None, genres=[{"id": 10751}], imdb_id="tt1109624",
                            release_dates={"results": [{"iso_3166_1": "US", "release_dates": [
@@ -374,6 +467,55 @@ def self_test():
         globals().update(tmdb=real_tmdb, get_json=real_get)
 
     assert problems([{"name": "good-movies", "kind": "movie", "discover": {}}]) == []
+    imdb_list = {"name": "good-movies", "kind": "movie", "discover": {}, "filter": {"minImdbRating": 7}}
+    assert len(problems([imdb_list])) == 1
+    assert len(problems([{"name": "good-movies", "kind": "movie", "imdb": {}}])) == 1
+    assert problems([dict(imdb_list, filter={"minImdbRating": 7, "minImdbVotes": 1000})]) == []
+    _imdb = {}
+    try:
+        build(imdb_list)
+        raise AssertionError("built without IMDb data")
+    except RuntimeError:
+        pass
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        with gzip.open(os.path.join(tmp, "title.ratings.tsv.gz"), "wt") as g:
+            g.write("tconst\taverageRating\tnumVotes\ntt1\t7.0\t12000\ntt2\t9.9\t999\ntt3\t6.1\t5000\n")
+        with gzip.open(os.path.join(tmp, "title.basics.tsv.gz"), "wt") as g:
+            g.write("tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres\n"
+                    "tt1\tmovie\tA\tA\t0\t2014\t\\N\t95\tComedy,Family\ntt2\tmovie\tB\tB\t0\t2001\t\\N\t90\tDrama\n"
+                    "tt3\ttvSeries\tC\tC\t0\t\\N\t\\N\t\\N\t\\N\n")
+        real_imdb = IMDB
+        globals()["IMDB"] = "file://" + tmp
+        try:
+            _imdb = load_imdb()
+        finally:
+            globals()["IMDB"] = real_imdb
+    assert _imdb == {"tt1": (7.0, 12000, "movie", 2014, frozenset({"Comedy", "Family"})), "tt3": (6.1, 5000, "tvSeries", 0, frozenset())}
+    assert imdb_titles("movie", {"minImdbVotes": 1000}, None) == ["tt1"] and imdb_titles("tv", {}, None) == ["tt3"]
+    assert imdb_titles("movie", {"minImdbRating": 7.1}, None) == [] and imdb_titles("movie", {"maxYear": 2013}, None) == []
+    assert imdb_titles("movie", {}, ["Family", "Horror"]) == ["tt1"] and imdb_titles("movie", {}, ["Horror"]) == []
+
+    def find_tmdb(path, **params):
+        if path == "/find/tt1":
+            return {"movie_results": [dict(movie, id=7)], "tv_results": []}
+        if path == "/movie/7":
+            return dict(movie, id=7, imdb_id="tt1", spoken_languages=[{"iso_639_1": "en"}])
+        raise AssertionError(path)
+    globals()["tmdb"] = find_tmdb
+    try:
+        from_imdb_list = {"name": "good", "kind": "movie", "imdb": {"genres": ["Comedy"]},
+                          "filter": {"minImdbVotes": 10000, "spokenLanguages": ["en"]}}
+        assert build(from_imdb_list) == [{"id": 7, "imdb_id": "tt1", "title": "Paddington", "release_year": 2014}]
+        assert build(dict(from_imdb_list, filter={"minImdbVotes": 10000, "excludeImdbGenres": ["Family"]})) == []
+    finally:
+        globals()["tmdb"] = real_tmdb
+    pages = {n: {"results": [{"id": n}], "total_pages": 3} for n in (1, 2, 3)}
+    globals()["tmdb"] = lambda path, **params: pages[params["page"]]
+    try:
+        assert [r["id"] for r in discover("movie", {})] == [1, 2, 3]
+    finally:
+        globals()["tmdb"] = real_tmdb
     assert len(problems([{"name": "Bad Name", "kind": "film", "filter": {"minVote": 1}, "sort": "title"}])) == 5
     LISTS[:] = [{"name": "good-movies", "kind": "movie", "discover": {}}]
     _built.clear()

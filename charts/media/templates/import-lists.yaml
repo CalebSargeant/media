@@ -67,11 +67,10 @@ spec:
           ports:
             - containerPort: {{ $app.port }}
               name: http
-          # Ready once every list has been built (or failed) once: a rollout keeps the old pod
-          # serving until then.
+          # Ready once listening, not once built: a first build takes minutes and Helm waits on
+          # readiness. Lists answer 503 until built, which Radarr and Sonarr retry.
           readinessProbe:
-            httpGet:
-              path: /healthz
+            tcpSocket:
               port: http
             periodSeconds: 10
           resources:

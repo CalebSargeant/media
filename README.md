@@ -72,8 +72,9 @@ node's `slskd.service.listenNodePort`, or peers cannot connect in.
 
 importLists serves each list in `importLists.lists` at
 `http://import-lists.<namespace>:8080/<name>`: point a Radarr "Custom Lists" or Sonarr
-"Custom List" import list at it. A list is a TMDb discover query and/or a seed list
-(served as is, plus the seeds' TMDb recommendations), narrowed by local filters such as
+"Custom List" import list at it. A list draws titles from a TMDb discover query, IMDb's
+daily datasets and/or a seed list (served as is, plus the seeds' TMDb recommendations),
+narrowed by local filters such as IMDb rating, votes and genres, spoken language,
 certifications and excluded keywords. Lists are rebuilt every `refreshHours`; one that
 has not been built yet answers 503, so Radarr and Sonarr never read it as empty.
 
