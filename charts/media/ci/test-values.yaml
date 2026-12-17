@@ -189,5 +189,3 @@ spotifySync:
 streamingSync:
   enabled: true
   existingSecret: streaming-sync
-  region: GB
-  providers: Netflix
