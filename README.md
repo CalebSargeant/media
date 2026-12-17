@@ -2,8 +2,8 @@
 
 Helm chart for a self-hosted media stack: Plex, Overseerr, Sonarr, Radarr, Lidarr,
 Bindery, Bazarr, Prowlarr, NZBHydra2, Spotweb, FlareSolverr, qBittorrent, SABnzbd, slskd,
-Soularr, Recyclarr, a job that drops titles you can already stream, one that reads Spotify data
-exports into Lidarr and Plex, and a service that serves Radarr and Sonarr import lists
+Soularr, Recyclarr, a daily job that searches the missing backlog and posts a digest, one that
+reads Spotify data exports into Lidarr and Plex, and a service that serves Radarr and Sonarr import lists
 built from TMDb rules.
 
 ## Install
@@ -46,7 +46,7 @@ The chart creates no Secrets. Point it at ones you manage:
 | soularr | `existingSecret` | `LIDARR_API_KEY`, `SLSKD_API_KEY` |
 | recyclarr | `existingSecret` | `SONARR_API_KEY`, `RADARR_API_KEY` |
 | spotifySync | `existingSecret` | `LIDARR_API_KEY`, optional `SLACK_BOT_TOKEN`, `PLEX_TOKEN`, `PLEX_TOKEN_<NAME>` |
-| streamingSync | `existingSecret` | `TMDB_API_KEY`, `RADARR_API_KEY`, `SONARR_API_KEY`, optional `SLACK_BOT_TOKEN` |
+| streamingSync | `existingSecret` | `RADARR_API_KEY`, `SONARR_API_KEY`, optional `SLACK_BOT_TOKEN` |
 | importLists | `existingSecret` | `TMDB_API_KEY` |
 
 spotifySync works with free Spotify accounts. Each person requests "Download your

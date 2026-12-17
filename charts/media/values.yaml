@@ -542,15 +542,11 @@ streamingSync:
   enabled: false
   image: python:3.12.16-slim
   schedule: "0 5 * * *"
-  # Secret with TMDB_API_KEY, RADARR_API_KEY, SONARR_API_KEY and, optionally, SLACK_BOT_TOKEN.
+  # Secret with RADARR_API_KEY, SONARR_API_KEY and, optionally, SLACK_BOT_TOKEN.
   existingSecret: ""
   # Each setting below is a string and becomes an env var when non-empty; empty
   # ones use the script's default.
   dryRun: "true"
-  region: ""
-  providers: ""
-  keepTag: ""
-  maxRemove: ""
   # Missing titles searched per app each day, rotating through the backlog; "0" turns it off.
   searchLimit: ""
   slackChannel: ""

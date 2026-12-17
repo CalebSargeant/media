@@ -1,29 +1,22 @@
 #!/usr/bin/env python3
-"""Daily media run: unmonitor titles that are on the configured streaming services
-(and bring back ones that left), search a rotating slice of the missing backlog, and
-post a digest of downloads, stuck items and changes to Slack.
+"""Daily media run: monitor and search again any title tagged auto-streaming, search a
+rotating slice of the missing backlog, and post a digest of downloads, stuck items and
+changes to Slack.
 
 Run with --self-test to check the digest rendering and the search rotation offline.
 """
 import datetime, json, os, sys, time, urllib.request, urllib.parse, urllib.error
 
-TMDB_KEY    = os.environ.get("TMDB_API_KEY", "")
 RADARR_URL  = os.environ.get("RADARR_URL", "http://radarr.media.svc.cluster.local:7878").rstrip("/")
 SONARR_URL  = os.environ.get("SONARR_URL", "http://sonarr.media.svc.cluster.local:8989").rstrip("/")
 RADARR_KEY  = os.environ.get("RADARR_API_KEY", "")
 SONARR_KEY  = os.environ.get("SONARR_API_KEY", "")
-REGION      = os.environ.get("REGION", "NL").upper()
-PROVIDER_NAMES = [p.strip() for p in os.environ.get("PROVIDERS", "Netflix,Amazon Prime Video").split(",") if p.strip()]
-PROVIDERS   = {p.lower() for p in PROVIDER_NAMES}
 DRY_RUN     = os.environ.get("DRY_RUN", "true").lower() != "false"
-KEEP_TAG    = os.environ.get("KEEP_TAG", "keep").lower()
 AUTO_TAG    = os.environ.get("AUTO_TAG", "auto-streaming").lower()
-MAX_REMOVE  = int(os.environ.get("MAX_REMOVE", "50"))
 LIST_MAX    = int(os.environ.get("LIST_MAX", "30"))  # titles per Slack list before "…and N more"
 SEARCH_LIMIT = int(os.environ.get("SEARCH_LIMIT", "10"))  # missing titles searched per app per day; 0 = off
 SLACK_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")
 SLACK_CHAN  = os.environ.get("SLACK_CHANNEL", "")
-TMDB        = "https://api.themoviedb.org/3"
 
 class ApiError(Exception):
     pass
@@ -65,51 +58,8 @@ def arr(app, method, path, params=None, body=None):
     base, key = (RADARR_URL, RADARR_KEY) if app == "radarr" else (SONARR_URL, SONARR_KEY)
     return http(method, "%s/api/v3/%s" % (base, path), {"X-Api-Key": key}, params, body)
 
-def tmdb_get(path, params=None):
-    p = {"api_key": TMDB_KEY}
-    p.update(params or {})
-    return http("GET", "%s%s" % (TMDB, path), params=p)
-
-def series_tmdb_id(s):
-    if s.get("tmdbId"):
-        return s["tmdbId"]
-    for src, val in (("tvdb_id", s.get("tvdbId")), ("imdb_id", s.get("imdbId"))):
-        if not val:
-            continue
-        try:
-            res = tmdb_get("/find/%s" % val, {"external_source": src})
-        except Exception:
-            return None
-        tv = (res or {}).get("tv_results") or []
-        if tv:
-            return tv[0]["id"]
-    return None
-
-def streaming_on(kind, tmdb_id):
-    # Matching provider names ([] = not on any of them); None when uncertain
-    # (request error / no id) -> SKIP
-    if not tmdb_id:
-        return None
-    try:
-        res = tmdb_get("/%s/%s/watch/providers" % (kind, tmdb_id))
-    except Exception as e:
-        print("  ? tmdb %s/%s failed: %s" % (kind, tmdb_id, e))
-        return None
-    region = (res or {}).get("results", {}).get(REGION) or {}
-    names = {p.get("provider_name", "") for p in region.get("flatrate", [])}
-    return sorted(n for n in names if n.lower() in PROVIDERS)
-
-def ensure_tag(app, label):
-    for t in (arr(app, "GET", "tag") or []):
-        if t["label"].lower() == label:
-            return t["id"]
-    created = arr(app, "POST", "tag", body={"label": label})
-    return created["id"] if created else None
-
-def delete_files(app, it):
-    ep, idk = ("moviefile", "movieId") if app == "radarr" else ("episodefile", "seriesId")
-    for f in (arr(app, "GET", ep, params={idk: it["id"]}) or []):
-        arr(app, "DELETE", "%s/%s" % (ep, f["id"]))
+def tag_id(app, name):
+    return next((t["id"] for t in arr(app, "GET", "tag") or [] if t["label"].lower() == name), None)
 
 def search(app, item_id):
     cmd = {"name": "MoviesSearch", "movieIds": [item_id]} if app == "radarr" \
@@ -121,38 +71,6 @@ def label(it):
     title, year = it.get("title", "?"), it.get("year")
     return "%s (%s)" % (title, year) if year and not title.endswith("(%s)" % year) else title
 
-def plan(app):
-    kind = "movie" if app == "radarr" else "tv"
-    res = "movie" if app == "radarr" else "series"
-    items = arr(app, "GET", res) or []
-    keep_id = ensure_tag(app, KEEP_TAG)
-    auto_id = ensure_tag(app, AUTO_TAG)
-    to_remove, to_readd, skipped = [], [], 0
-    for it in items:
-        tags = it.get("tags", [])
-        if keep_id in tags:
-            continue
-        tmdb_id = it.get("tmdbId") if app == "radarr" else series_tmdb_id(it)
-        providers = streaming_on(kind, tmdb_id)
-        if providers is None:
-            skipped += 1
-            continue
-        has_file = it.get("hasFile", False) or it.get("statistics", {}).get("sizeOnDisk", 0) > 0
-        if providers:
-            if has_file or it.get("monitored"):
-                to_remove.append((it, providers))
-        elif auto_id in tags:
-            to_readd.append((it, []))
-    return res, auto_id, to_remove, to_readd, skipped, items
-
-def remove(app, res, auto_id, it):
-    # Unmonitor before deleting: if the update is rejected nothing is deleted.
-    # Deleting first left a still-monitored title with no files, which was
-    # downloaded again and deleted again on every run.
-    arr(app, "PUT", "%s/%s" % (res, it["id"]),
-        body={**it, "monitored": False, "tags": sorted(set(it.get("tags", [])) | {auto_id})})
-    delete_files(app, it)
-
 def readd(app, res, auto_id, it):
     arr(app, "PUT", "%s/%s" % (res, it["id"]),
         body={**it, "monitored": True, "tags": sorted(set(it.get("tags", [])) - {auto_id})})
@@ -160,13 +78,13 @@ def readd(app, res, auto_id, it):
 
 def apply(app, res, auto_id, entries, action):
     done, failed = [], []
-    for it, providers in entries:
+    for it, extra in entries:
         if DRY_RUN:
-            done.append((it, providers))
+            done.append((it, extra))
             continue
         try:
             action(app, res, auto_id, it)
-            done.append((it, providers))
+            done.append((it, extra))
         except Exception as e:
             print("  ! %s %s failed: %s" % (action.__name__, label(it), e))
             failed.append((it, str(e)))
@@ -305,53 +223,40 @@ def render(report, today):
             miss.append("%s %s missing · %s %d %s today" % (a["missing"], noun, verb, a["searched"], "series" if app == "sonarr" else "films"))
     if miss:
         blocks.append(section("Missing", miss))
-    stream = []
+    back = []
     for app in ("radarr", "sonarr"):
-        st = report.get(app, {}).get("streaming")
+        st = report.get(app, {}).get("restored")
         if not st:
             continue
-        stream += title_lines("−", st["removed"], lambda providers: " · " + ", ".join(providers))
-        stream += title_lines("+", st["readded"], lambda _: " · back, downloading again")
-        stream += title_lines("⚠️ not removed:", st["failed"], lambda err: " · " + slack_escape(err))
-        if st.get("capped"):
-            stream.append("⚠️ %s: %d titles on streaming is over the cap of %d, nothing changed" % (app, st["capped"], MAX_REMOVE))
-    if stream:
-        verb = "would delete" if DRY_RUN else "deleted"
-        blocks.append(section("Streaming · %s because on %s (%s)" % (verb, " or ".join(PROVIDER_NAMES), REGION), stream))
-    skipped = sum(report.get(app, {}).get("skipped", 0) for app in ("radarr", "sonarr"))
-    if skipped:
-        blocks.append({"type": "context", "elements": [{"type": "mrkdwn",
-                       "text": "%d titles skipped: TMDB has no streaming data for them" % skipped}]})
-    worth = bool(down or look or stream)
+        back += title_lines("+", st["readded"], lambda _: "")
+        back += title_lines("⚠️ not re-added:", st["failed"], lambda err: " · " + slack_escape(err))
+    if back:
+        verb = "would monitor" if DRY_RUN else "monitored"
+        blocks.append(section("Back from streaming · %s and searched again" % verb, back))
+    worth = bool(down or look or back)
     text = "%s: %d downloaded, %d need a look" % (head, len(down), len(look))
     return worth, text, blocks
 
-def stream_changes(app):
-    res, auto_id, to_remove, to_readd, skipped, items = plan(app)
-    capped = len(to_remove) if len(to_remove) > MAX_REMOVE else 0
-    if capped:
-        # a runaway plan means the TMDB data is suspect, so change nothing at all
-        removed, remove_failed, readded, readd_failed = [], [], [], []
-    else:
-        removed, remove_failed = apply(app, res, auto_id, to_remove, remove)
-        readded, readd_failed = apply(app, res, auto_id, to_readd, readd)
-    print("  %s: removed %d, re-added %d, failed %d, skipped %d%s" % (
-        app, len(removed), len(readded), len(remove_failed) + len(readd_failed), skipped,
-        "  [SAFETY CAP HIT, %d on streaming, nothing changed]" % capped if capped else ""))
-    return items, {"removed": removed, "readded": readded, "failed": remove_failed + readd_failed,
-                   "capped": capped}, skipped
+def restore(app):
+    res = "movie" if app == "radarr" else "series"
+    items = arr(app, "GET", res) or []
+    auto_id = tag_id(app, AUTO_TAG)
+    tagged = [(it, None) for it in items if auto_id is not None and auto_id in it.get("tags", [])]
+    readded, failed = apply(app, res, auto_id, tagged, readd)
+    print("  %s: monitored again %d, failed %d" % (app, len(readded), len(failed)))
+    return items, {"readded": readded, "failed": failed}
 
 def main():
-    missing = [k for k, v in (("TMDB_API_KEY", TMDB_KEY), ("RADARR_API_KEY", RADARR_KEY), ("SONARR_API_KEY", SONARR_KEY)) if not v]
+    missing = [k for k, v in (("RADARR_API_KEY", RADARR_KEY), ("SONARR_API_KEY", SONARR_KEY)) if not v]
     if missing:
         sys.exit("missing env: " + ", ".join(missing))
-    print("streaming-sync [%s] region=%s providers=%s" % ("DRY-RUN" if DRY_RUN else "LIVE", REGION, PROVIDER_NAMES))
+    print("media run [%s]" % ("DRY-RUN" if DRY_RUN else "LIVE"))
     day = int(time.time() // 86400)
     report = {"errors": []}
     for app in ("radarr", "sonarr"):
         try:
-            items, stream, skipped = stream_changes(app)
-            report[app] = dict(collect(app, items, day), streaming=stream, skipped=skipped)
+            items, restored = restore(app)
+            report[app] = dict(collect(app, items, day), restored=restored)
         except Exception as e:
             print("  !! %s failed: %s" % (app, e))
             report["errors"].append((app, str(e)))
@@ -393,21 +298,36 @@ def self_test():
     assert queue_reason(look[0]) == "No files found are eligible for import" and queue_reason(look[1]) == "stalled"
     big = section("Downloaded", ["🎬 %s" % ("x" * 100) for _ in range(60)])
     assert len(big["text"]["text"]) <= 3000 and big["text"]["text"].endswith("more")
-    quiet = {"radarr": {"downloaded": [], "attention": [], "missing": 3, "searched": 3, "skipped": 9,
-                        "streaming": {"removed": [], "readded": [], "failed": [], "capped": 0}}, "errors": []}
+    quiet = {"radarr": {"downloaded": [], "attention": [], "missing": 3, "searched": 3,
+                        "restored": {"readded": [], "failed": []}}, "errors": []}
     worth, _, _ = render(quiet, datetime.date(2026, 12, 16))
     assert not worth
     busy = {"radarr": {"downloaded": ["Dune (2021)"], "attention": ["Poltergeist II (1986): No files found are eligible for import"],
-                       "missing": 41, "searched": 10, "skipped": 9,
-                       "streaming": {"removed": [({"title": "Saltburn", "year": 2023}, ["Amazon Prime Video"])],
-                                     "readded": [], "failed": [], "capped": 0}},
+                       "missing": 41, "searched": 10,
+                       "restored": {"readded": [({"title": "Saltburn", "year": 2023}, None)], "failed": []}},
             "sonarr": {"downloaded": ["Puffin Rock · 78 episodes"], "attention": [], "missing": 120, "searched": 10,
-                       "skipped": 1, "streaming": {"removed": [], "readded": [({"title": "Sanditon"}, [])], "failed": [], "capped": 0}},
+                       "restored": {"readded": [], "failed": [({"title": "Sanditon"}, "HTTP 500")]}},
             "errors": []}
     worth, text, blocks = render(busy, datetime.date(2026, 12, 16))
     assert worth and blocks[0]["text"]["text"] == "Media · Wed 16 Dec"
-    assert [b["text"]["text"].split("\n")[0] for b in blocks[1:-1]][:3] == ["*Downloaded*", "*Needs a look*", "*Missing*"]
-    assert blocks[-1]["type"] == "context" and blocks[-1]["elements"][0]["text"].startswith("10 titles skipped")
+    assert [b["text"]["text"].split("\n")[0] for b in blocks[1:]] == [
+        "*Downloaded*", "*Needs a look*", "*Missing*", "*Back from streaming · monitored and searched again*"]
+    assert blocks[-1]["text"]["text"].split("\n")[1:] == ["+ Saltburn (2023)", "⚠️ not re-added: Sanditon · HTTP 500"]
+    calls = []
+    def fake(app, method, path, params=None, body=None):
+        calls.append((method, path, body))
+        return {"tag": [{"id": 3, "label": "auto-streaming"}, {"id": 4, "label": "kids"}],
+                "movie": [{"id": 1, "title": "Saltburn", "tags": [3, 4]}, {"id": 2, "title": "Dune", "tags": [4]}]}.get(path)
+    global arr
+    real, arr = arr, fake
+    try:
+        _, st = restore("radarr")
+    finally:
+        arr = real
+    assert [label(it) for it, _ in st["readded"]] == ["Saltburn"] and not st["failed"]
+    put, cmd = calls[2:]
+    assert put[:2] == ("PUT", "movie/1") and put[2]["monitored"] is True and put[2]["tags"] == [4]
+    assert cmd == ("POST", "command", {"name": "MoviesSearch", "movieIds": [1]})
     if "-v" in sys.argv:
         print(json.dumps({"text": text, "blocks": blocks}, ensure_ascii=False, indent=1))
     print("self-test passed")
