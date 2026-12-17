@@ -66,10 +66,24 @@ importLists:
   lists:
     - name: good-movies
       kind: movie
+      imdb: {}
+      filter:
+        minYear: 2000
+        spokenLanguages: [en]
+        minImdbRating: 7
+        minImdbVotes: 10000
+        excludeImdbGenres: [Animation, Documentary, Family, Romance]
+    - name: good-horrors
+      kind: movie
       discover:
-        primary_release_date.gte: "2000-01-01"
-        vote_average.gte: 7
-        vote_count.gte: 300
+        with_genres: "27"
+        primary_release_date.gte: "1980-01-01"
+      imdb:
+        genres: [Horror]
+      filter:
+        minYear: 1980
+        minImdbRating: 6.5
+        minImdbVotes: 10000
     - name: kids-series
       kind: tv
       seedsUrl: https://example.com/kids-series.json

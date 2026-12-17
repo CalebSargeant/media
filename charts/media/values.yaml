@@ -154,25 +154,33 @@ importLists:
   #   name: good-movies    # served at /good-movies
   #   kind: movie          # movie for Radarr, tv for Sonarr
   #   discover: {}         # TMDb /discover/movie or /discover/tv parameters, sent as-is
+  #   imdb: {}             # IMDb titles meeting the filter's IMDb and year rules, with any
+  #                        # of imdb.genres (IMDb's names) when set; needs minImdbVotes
   #   seedsUrl: ""         # a list in the same shape, served as part of this one, whose
   #                        # titles' TMDb recommendations become candidates
   #   filter: {}           # rules for discovered and recommended titles (never seeds):
   #                        # genres, excludeGenres, minRating, maxRating, minVotes, minYear,
-  #                        # maxYear, languages, exclude, excludeKeywords, certifications
+  #                        # maxYear, languages, excludeLanguages, spokenLanguages, exclude,
+  #                        # excludeKeywords, certifications, minImdbRating, maxImdbRating,
+  #                        # excludeImdbGenres, minImdbVotes (1000 or more, needed with the
+  #                        # other IMDb rules; IMDb's daily datasets, fetched each rebuild)
   #   sort: votes          # rating, votes, popularity or year, highest first
   #   limit: 100           # most titles beyond the seeds
-  # A list needs discover or seedsUrl.
+  # A list needs discover, imdb or seedsUrl.
   lists: []
   #  - name: good-movies
   #    kind: movie
-  #    discover:
-  #      primary_release_date.gte: "2000-01-01"
-  #      vote_average.gte: 7
-  #      vote_count.gte: 300
+  #    imdb: {}
+  #    filter:
+  #      minYear: 2000
+  #      spokenLanguages: [en]
+  #      minImdbRating: 7
+  #      minImdbVotes: 10000
+  #      excludeImdbGenres: [Animation, Documentary, Family, Romance]
   resources:
     requests:
       cpu: 10m
-      memory: 48Mi
+      memory: 128Mi  # IMDb's datasets take about 60Mi
     limits:
       memory: 256Mi
 
