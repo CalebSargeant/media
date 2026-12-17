@@ -203,3 +203,5 @@ spotifySync:
 streamingSync:
   enabled: true
   existingSecret: streaming-sync
+  listTags: list,mdblist
+  maxDelete: "20"

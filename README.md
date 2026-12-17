@@ -2,9 +2,9 @@
 
 Helm chart for a self-hosted media stack: Plex, Overseerr, Sonarr, Radarr, Lidarr,
 Bindery, Bazarr, Prowlarr, NZBHydra2, Spotweb, FlareSolverr, qBittorrent, SABnzbd, slskd,
-Soularr, Recyclarr, a daily job that searches the missing backlog and posts a digest, one that
-reads Spotify data exports into Lidarr and Plex, and a service that serves Radarr and Sonarr import lists
-built from TMDb rules.
+Soularr, Recyclarr, a daily job that deletes what fell off the import lists, searches the
+missing backlog and posts a digest, one that reads Spotify data exports into Lidarr and Plex,
+and a service that serves Radarr and Sonarr import lists built from TMDb and IMDb rules.
 
 ## Install
 

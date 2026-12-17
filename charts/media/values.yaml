@@ -561,6 +561,11 @@ streamingSync:
   # Defaults to the radarr and sonarr Services in the `media` namespace.
   radarrUrl: ""
   sonarrUrl: ""
+  # Tags the import lists put on what they add, comma-separated. A title with one is
+  # deleted, with its files, once it is on no enabled list; empty turns deleting off.
+  listTags: ""
+  # More off-list titles than this in one run: delete none and flag it in the digest.
+  maxDelete: ""
   resources:
     requests:
       cpu: 10m
