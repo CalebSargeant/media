@@ -24,8 +24,9 @@ LIDARR_SETTINGS (JSON) holds Lidarr's own settings, applied at the start of each
 run: a qualityProfile {name, allowed, cutoff} made the default of every rootFolder,
 a metadataProfile {name, primaryTypes} limiting which release types are listed,
 the default delayProfile [{protocol, delay}] in order of preference, indexer
-priorities by name, and the download clients and connections that must exist
-(they hold keys, so they are checked, not created).
+priorities by name, config pages to merge ({naming: {renameTracks: true}}), metadata
+writers to set by name ({enable, fields}), and the download clients and connections
+that must exist (they hold keys, so they are checked, not created).
 
 Run with --self-test to check the parsing and planning without network access.
 """
@@ -405,6 +406,11 @@ def delay_items(items, wanted):
     return out + list(by.values())
 
 
+def writer_fields(fields, want):
+    """Pure: a metadata writer's fields with the values in want {name: value} set."""
+    return [dict(f, value=want.get(f["name"], f.get("value"))) for f in fields]
+
+
 def apply_settings(cfg):
     """Brings Lidarr in line with LIDARR_SETTINGS. Returns failures."""
     failures = []
@@ -453,6 +459,20 @@ def apply_settings(cfg):
         if i["name"] in want and i["priority"] != want[i["name"]]:
             lidarr("PUT", f"indexer/{i['id']}", dict(i, priority=want[i["name"]]))
     missing = [n for n in want if n not in have]
+    for page, want in cfg.get("config", {}).items():
+        cur = lidarr("GET", f"config/{page}")
+        if any(cur.get(k) != v for k, v in want.items()):
+            lidarr("PUT", f"config/{page}", dict(cur, **want))
+    writers = cfg.get("metadata", {})
+    have = set()
+    for m in lidarr("GET", "metadata") if writers else []:
+        have.add(m["name"])
+        if m["name"] in writers:
+            w = writers[m["name"]]
+            fields = writer_fields(m["fields"], w.get("fields", {}))
+            if (m["enable"], m["fields"]) != (w.get("enable", True), fields):
+                lidarr("PUT", f"metadata/{m['id']}", dict(m, enable=w.get("enable", True), fields=fields))
+    missing += [n for n in writers if n not in have]
     for path, names in (("downloadclient", cfg.get("downloadClients", [])), ("notification", cfg.get("connections", []))):
         have = {x["name"] for x in lidarr("GET", path)}
         missing += [n for n in names if n not in have]
@@ -616,6 +636,8 @@ def self_test():
     assert changed and "Top" in blocks[1]["text"]["text"] and "Followed" in blocks[2]["text"]["text"]
     assert not message([], [], [], [], [("A", "B")], [("Ann", 0, 3)], [])[2]  # nothing new, no post
     assert names_line([str(i) for i in range(45)]).endswith("+5 more")
+    fields = [{"name": "albumImages", "value": False}, {"name": "albumMetadata", "value": True}]
+    assert writer_fields(fields, {"albumImages": True}) == [{"name": "albumImages", "value": True}, fields[1]]
     print("self-test passed")
 
 

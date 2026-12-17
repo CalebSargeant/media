@@ -602,6 +602,8 @@ spotifySync:
   #  metadataProfile: {name: Standard, primaryTypes: [Album, EP]}
   #  delayProfile: [{protocol: usenet, delay: 0}, {protocol: torrent, delay: 30}]
   #  indexerPriority: {NZBHydra2: 5}
+  #  config: {naming: {renameTracks: true}, metadataprovider: {writeAudioTags: sync}}
+  #  metadata: {"Kodi (XBMC) / Emby": {enable: true, fields: {artistImages: true, albumImages: true}}}
   #  downloadClients: [SABnzbd, qBittorrent]
   #  connections: [Plex]
   resources:
