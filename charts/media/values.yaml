@@ -437,7 +437,9 @@ soularr:
   interval: "300"
   # config.ini; see https://github.com/mrusse/soularr for every option. Both
   # download_dir values are slskd.downloadsDir, since all three apps mount the
-  # downloads volume at /downloads.
+  # downloads volume at /downloads. Soularr relabels what it downloads with the wanted
+  # artist and album, so a loose match reaches Lidarr looking right. Its own defaults
+  # (search by title only, half the filename matching) let other artists' songs through.
   config: |
     [Lidarr]
     api_key = ${LIDARR_API_KEY}
@@ -456,6 +458,8 @@ soularr:
     search_type = incrementing_page
     number_of_albums_to_grab = 10
     search_retry_wait_hours = 24
+    album_prepend_artist = True
+    minimum_filename_match_ratio = 0.8
     ignore_failed_users = True
   resources:
     requests:
