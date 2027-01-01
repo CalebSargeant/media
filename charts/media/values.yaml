@@ -585,15 +585,17 @@ spotifySync:
   # PLEX_TOKEN and PLEX_TOKEN_<NAME> (a person's own token, so their playlist lands
   # in their Plex account).
   existingSecret: ""
-  # Each person's unzipped Spotify data export lives in <exports>/<name>. topN: how
-  # many of their most played artists to monitor fully (0 = none). playlist: keep a
-  # "<name> · Liked songs" playlist in Plex.
+  # Each person's unzipped Spotify data export lives in <exports>/<name>, put there
+  # by hand or taken from a zip the same Slack bot posts in slackChannel (see the
+  # README). topN: how many of their most played artists to monitor fully (0 =
+  # none). playlist: keep a "<name> · Liked songs" playlist in Plex.
   people: []
   #  - name: caleb
   #    topN: 20
   #    playlist: false
-  # Volume source holding the exports, mounted read-only at /exports, e.g.
-  # hostPath: {path: /mnt/raid/spotify-exports}
+  # Volume source holding the exports, mounted writable at /exports (the job unpacks
+  # exports from Slack there and keeps the one before as .<name>.previous), e.g.
+  # hostPath: {path: /mnt/raid/spotify-exports, type: DirectoryOrCreate}
   exports: {}
   # Each setting below is a string and becomes an env var when non-empty; empty
   # ones use the script's default (dry run off only when "false", the first root

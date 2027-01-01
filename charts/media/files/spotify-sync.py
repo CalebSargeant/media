@@ -1,7 +1,17 @@
 """Sync Spotify data exports into Lidarr and Plex.
 
-Each person in PEOPLE drops their unzipped Spotify "Download your data" export
-into EXPORTS_DIR/<name>. From each export:
+Each person in PEOPLE has their unzipped Spotify "Download your data" export in
+EXPORTS_DIR/<name>, put there by hand or taken from Slack. With SLACK_BOT_TOKEN and
+SLACK_CHANNEL set, each run first reads the channel's last 30 days for messages
+this same bot posted with metadata {"event_type": "spotify_export",
+"event_payload": {"person": "<name>", "file_id": "F..."}}. The newest zip per
+person that was not taken before is checked (size, file count, no unsafe paths or
+symlinks), only its YourLibrary.json and streaming history files are unpacked, and
+it replaces EXPORTS_DIR/<name>, keeping the old export as EXPORTS_DIR/.<name>.previous.
+Taken file ids are kept in EXPORTS_DIR/.slack-taken.json; a zip that fails the
+checks is marked taken too, so it is reported once and not fetched again.
+
+From each export:
 
 - their topN most played artists (summed over the streaming history) are added
   to Lidarr with the TAG tag and fully monitored. Tagged artists that drop out
@@ -20,6 +30,10 @@ that person (…/caleb), or in …/shared when several people have it, so each
 person's Plex library holds only their music. The run is idempotent, so it can
 run daily.
 
+Nobody is unmonitored in a run where anything failed, a person's export holds no
+plays, liked songs or followed artists, or it holds under half the artists of
+their .previous export (remove EXPORTS_DIR/.<name>.previous to accept it).
+
 LIDARR_SETTINGS (JSON) holds Lidarr's own settings, applied at the start of each
 run: a qualityProfile {name, allowed, cutoff} made the default of every rootFolder,
 a metadataProfile {name, primaryTypes} limiting which release types are listed,
@@ -31,15 +45,21 @@ that must exist (they hold keys, so they are checked, not created).
 Run with --self-test to check the parsing and planning without network access.
 """
 
+import fnmatch
 import glob
 import json
 import os
 import re
+import shutil
+import stat
 import sys
+import tempfile
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from collections import Counter
 
 LIDARR_URL = os.environ.get("LIDARR_URL", "http://lidarr.media.svc.cluster.local:8686").rstrip("/")
@@ -56,6 +76,11 @@ SLACK_CHANNEL = os.environ.get("SLACK_CHANNEL", "")
 PLEX_URL = os.environ.get("PLEX_URL", "http://plex.media.svc.cluster.local:32400").rstrip("/")
 PLEX_SECTION = os.environ.get("PLEX_MUSIC_SECTION", "")
 UA = "media-spotify-sync/1.0"
+PLAY_FILES = ("StreamingHistory*.json", "Streaming_History_Audio_*.json")
+TAKEN_FILE = ".slack-taken.json"
+ZIP_MAX = 256 << 20  # the download, and each file in it
+ZIP_TOTAL = 1 << 30
+ZIP_MEMBERS = 2000
 
 
 def http(method, url, body=None, headers=None):
@@ -86,9 +111,7 @@ def norm(s):
 def read_export(folder):
     """Returns (ms played per artist, liked [(artist, album, track)], followed [artist])."""
     plays = Counter()
-    files = glob.glob(os.path.join(folder, "**", "StreamingHistory*.json"), recursive=True) + \
-        glob.glob(os.path.join(folder, "**", "Streaming_History_Audio_*.json"), recursive=True)
-    for path in files:
+    for path in [p for pat in PLAY_FILES for p in glob.glob(os.path.join(folder, "**", pat), recursive=True)]:
         with open(path, encoding="utf-8") as f:
             for p in json.load(f):
                 artist = p.get("artistName") or p.get("master_metadata_album_artist_name")
@@ -105,6 +128,22 @@ def read_export(folder):
 
 def top_artists(plays, n):
     return [a for a, _ in sorted(plays.items(), key=lambda kv: (-kv[1], kv[0]))[:n]]
+
+
+def unmonitor_guard(name, export, previous):
+    """Pure: why this person's export must block unmonitoring, or None.
+
+    export and previous: read_export results for the export and for the one it replaced.
+    """
+    def keys(e):
+        return {norm(a) for a in [*e[0], *(t[0] for t in e[1]), *e[2]]}
+    cur, old = keys(export), keys(previous)
+    if not cur:
+        return f"{name}: no plays, liked songs or followed artists in the export; not unmonitoring anyone"
+    if 2 * len(cur) < len(old):
+        return (f"{name}: export has {len(cur)} artists, under half of the {len(old)} in the one before; not unmonitoring "
+                f"anyone. If it is right, remove {os.path.join(EXPORTS_DIR, '.' + name + '.previous')}")
+    return None
 
 
 def plan(names, top, liked, mbid, artists, tag_id, keep_id):
@@ -380,6 +419,171 @@ def slack(text, blocks=None):
         print(f"slack: {r.get('error')}")
 
 
+def slack_api(method, params):
+    r = http("GET", f"https://slack.com/api/{method}?{urllib.parse.urlencode(params)}",
+             headers={"Authorization": f"Bearer {SLACK_TOKEN}"}) or {}
+    if not r.get("ok"):
+        raise ValueError(f"Slack {method}: {r.get('error')}")
+    return r
+
+
+def history(call, channel, oldest):
+    """Every message in channel since oldest, following the cursor."""
+    msgs, cursor = [], None
+    while True:
+        r = call("conversations.history", {"channel": channel, "oldest": oldest, "include_all_metadata": "true",
+                                           "limit": 200, **({"cursor": cursor} if cursor else {})})
+        msgs += r.get("messages") or []
+        cursor = (r.get("response_metadata") or {}).get("next_cursor")
+        if not cursor:
+            return msgs
+
+
+def pick_exports(msgs, me, people, taken):
+    """Pure: {person name: file id} of the newest spotify_export message per person that this bot posted.
+
+    me: auth.test's bot_id and user_id. A person whose newest file id is in taken {name: id} is left out.
+    """
+    names = {p["name"].lower(): p["name"] for p in people}
+    newest = {}
+    for m in msgs:
+        meta = m.get("metadata") or {}
+        mine = (me.get("bot_id") and m.get("bot_id") == me["bot_id"]) or (me.get("user_id") and m.get("user") == me["user_id"])
+        if not mine or meta.get("event_type") != "spotify_export":
+            continue
+        payload = meta.get("event_payload") or {}
+        name, fid, ts = names.get(str(payload.get("person") or "").lower()), payload.get("file_id"), float(m.get("ts") or 0)
+        if name and fid and ts > newest.get(name, (0, ""))[0]:
+            newest[name] = (ts, fid)
+    return {n: fid for n, (_, fid) in newest.items() if taken.get(n) != fid}
+
+
+class BadExport(ValueError):
+    """A Slack export that will never pass, so it is marked taken and not fetched again."""
+
+
+def copy_capped(src, f, limit):
+    left = limit
+    while chunk := src.read(1 << 20):
+        left -= len(chunk)
+        if left < 0:
+            raise BadExport(f"over {limit} bytes")
+        f.write(chunk)
+
+
+def download(url, dest, limit=ZIP_MAX):
+    u = urllib.parse.urlsplit(url)
+    # the request carries the bot token
+    if u.scheme != "https" or not (u.hostname or "").endswith(".slack.com"):
+        raise ValueError(f"not a Slack file URL: {u.scheme}://{u.hostname}")
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Authorization": f"Bearer {SLACK_TOKEN}"})
+    with urllib.request.urlopen(req, timeout=120) as r, open(dest, "wb") as f:
+        copy_capped(r, f, limit)
+
+
+def check_zip(path, limit=ZIP_MAX, total=ZIP_TOTAL, count=ZIP_MEMBERS):
+    """The Spotify files to unpack from an export zip; raises BadExport when it looks unsafe or holds none.
+
+    limit caps each file, total all files unpacked, count the number of entries.
+    """
+    if os.path.getsize(path) > ZIP_MAX or not zipfile.is_zipfile(path):
+        raise BadExport(f"not a zip file of at most {ZIP_MAX >> 20} MiB")
+    with zipfile.ZipFile(path) as z:
+        infos = z.infolist()
+    if len(infos) > count or sum(i.file_size for i in infos) > total:
+        raise BadExport(f"more than {count} entries or {total} bytes unpacked")
+    seen, keep = set(), []
+    for i in infos:
+        n = i.filename
+        if n in seen or n.startswith("/") or "\\" in n or re.match(r"[A-Za-z]:", n) or ".." in n.split("/"):
+            raise BadExport(f"unsafe or duplicate name {n!r}")
+        if stat.S_ISLNK(i.external_attr >> 16) or i.file_size > limit:
+            raise BadExport(f"{n!r} is a symlink or over {limit} bytes")
+        seen.add(n)
+        base = n.rsplit("/", 1)[-1]
+        if base == "YourLibrary.json" or any(fnmatch.fnmatchcase(base, p) for p in PLAY_FILES):
+            keep.append(n)
+    if not keep:
+        raise BadExport("no YourLibrary.json or streaming history in it")
+    return keep
+
+
+def unpack(path, members, dest, limit=ZIP_MAX):
+    """Writes only members into dest, reading at most limit bytes of each."""
+    with zipfile.ZipFile(path) as z:
+        for n in members:
+            out = os.path.join(dest, *n.split("/"))
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with z.open(n) as src, open(out, "wb") as f:
+                copy_capped(src, f, limit)
+
+
+def swap(exports, name, fresh):
+    """Moves fresh to exports/name, keeping the export it replaces as exports/.name.previous."""
+    cur, prev = os.path.join(exports, name), os.path.join(exports, f".{name}.previous")
+    if os.path.isdir(prev):
+        shutil.rmtree(prev)
+    moved = os.path.exists(cur)
+    if moved:
+        os.rename(cur, prev)
+    try:
+        os.rename(fresh, cur)
+    except OSError:
+        if moved:
+            os.rename(prev, cur)
+        raise
+
+
+def fetch_exports(exports, people, call, fetch, now):
+    """Swaps in each person's newest Spotify export zip this bot posted in SLACK_CHANNEL. Returns failures."""
+    taken_path = os.path.join(exports, TAKEN_FILE)
+    try:
+        me = call("auth.test", {})
+        msgs = history(call, SLACK_CHANNEL, f"{now - 30 * 86400:.0f}")
+        taken = {}
+        if os.path.exists(taken_path):
+            with open(taken_path, encoding="utf-8") as f:
+                taken = json.load(f)
+    except Exception as e:
+        return [f"Spotify exports from Slack: {e}"]
+    for old in glob.glob(os.path.join(exports, ".incoming-*")):
+        shutil.rmtree(old, ignore_errors=True)
+    new, before, failures = pick_exports(msgs, me, people, taken), dict(taken), []
+    for p in people:
+        name, fid, work = p["name"], new.get(p["name"]), None
+        if not fid:
+            print(f"{name}: no new Spotify export in Slack")
+            continue
+        try:
+            work = tempfile.mkdtemp(prefix=f".incoming-{name}-", dir=exports)
+            zpath, fresh = os.path.join(work, "export.zip"), os.path.join(work, "export")
+            fetch(call("files.info", {"file": fid})["file"]["url_private_download"], zpath)
+            unpack(zpath, check_zip(zpath), fresh)
+            try:
+                read_export(fresh)
+            except Exception as e:
+                raise BadExport(f"unreadable: {e}") from e
+            swap(exports, name, fresh)
+            taken[name] = fid
+            print(f"{name}: took Spotify export {fid} from Slack")
+        except BadExport as e:
+            taken[name] = fid
+            failures.append(f"{name}: refused Spotify export {fid} from Slack (not retried): {e}")
+        except Exception as e:
+            failures.append(f"{name}: could not take Spotify export {fid} from Slack, kept the old one: {e}")
+        finally:
+            if work:
+                shutil.rmtree(work, ignore_errors=True)
+    if taken != before:
+        try:
+            with open(taken_path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(taken, f, indent=1, sort_keys=True)
+            os.replace(taken_path + ".tmp", taken_path)
+        except OSError as e:
+            failures.append(f"save {taken_path}: {e}")
+    return failures
+
+
 def quality_items(items, allowed):
     """Pure: the profile's items with only the named groups or qualities allowed."""
     out = json.loads(json.dumps(items))
@@ -487,14 +691,17 @@ def main():
     if not PEOPLE:
         sys.exit("missing env: PEOPLE")
     failures, names, top, liked_keys, people, keys_by_tag, labels = [], {}, set(), set(), [], {}, {}
+    if SLACK_TOKEN and SLACK_CHANNEL:
+        failures += fetch_exports(EXPORTS_DIR, PEOPLE, slack_api, download, time.time())
     if LIDARR_SETTINGS and not DRY_RUN:
         failures += apply_settings(LIDARR_SETTINGS)
     for p in PEOPLE:
         folder = os.path.join(EXPORTS_DIR, p["name"])
         plays, liked, followed = read_export(folder)
         n = int(p.get("topN") or 0)
-        if n and not plays:
-            failures.append(f"{p['name']}: no streaming history in {folder}; not unmonitoring anyone")
+        why = unmonitor_guard(p["name"], (plays, liked, followed), read_export(os.path.join(EXPORTS_DIR, f".{p['name']}.previous")))
+        if why or (n and not plays):
+            failures.append(why or f"{p['name']}: no streaming history in {folder}; not unmonitoring anyone")
         best = top_artists(plays, n) if n else []
         print(f"{p['name']}: {len(plays)} artists played, {len(liked)} liked songs, {len(followed)} followed")
         for name in best + [a for a, _, _ in liked] + followed:
@@ -556,7 +763,8 @@ def main():
 
 
 def self_test():
-    import tempfile
+    import io
+    import warnings
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "StreamingHistory_music_0.json"), "w") as f:
             json.dump([{"endTime": "2026-01-01 10:00", "artistName": "Björk", "trackName": "Joga", "msPlayed": 300000},
@@ -638,6 +846,108 @@ def self_test():
     assert names_line([str(i) for i in range(45)]).endswith("+5 more")
     fields = [{"name": "albumImages", "value": False}, {"name": "albumMetadata", "value": True}]
     assert writer_fields(fields, {"albumImages": True}) == [{"name": "albumImages", "value": True}, fields[1]]
+
+    def zipped(entries):
+        b = io.BytesIO()
+        with warnings.catch_warnings(), zipfile.ZipFile(b, "w") as z:
+            warnings.simplefilter("ignore")  # duplicate names are one of the cases
+            for name, data in entries:
+                z.writestr(name, data)
+        return b.getvalue()
+
+    def raises(fn, *args, **kw):
+        try:
+            fn(*args, **kw)
+        except ValueError:
+            return True
+        return False
+
+    lib = json.dumps({"tracks": [{"artist": "Air", "album": "Moon Safari", "track": "Talisman"}], "artists": [{"name": "Moby"}]})
+    good = zipped([("Spotify Account Data/", ""), ("Spotify Account Data/YourLibrary.json", lib),
+                   ("Spotify Account Data/StreamingHistory_music_0.json", "[]"),
+                   ("Spotify Account Data/Payments.json", '{"card": "made up"}'), ("Spotify Account Data/Userdata.json", '{"address": "made up"}')])
+    link = zipfile.ZipInfo("YourLibrary.json")
+    link.external_attr = (stat.S_IFLNK | 0o777) << 16
+    with tempfile.TemporaryDirectory() as d:
+        z = os.path.join(d, "x.zip")
+
+        def check(data, **kw):
+            with open(z, "wb") as f:
+                f.write(data)
+            return check_zip(z, **kw)
+
+        out = os.path.join(d, "out")
+        unpack(z, check(good), out)
+        got = sorted(os.path.relpath(os.path.join(r, f), out) for r, _, fs in os.walk(out) for f in fs)
+        assert got == ["Spotify Account Data/StreamingHistory_music_0.json", "Spotify Account Data/YourLibrary.json"], got
+        assert raises(unpack, z, check(good), os.path.join(d, "out2"), limit=5)  # reads are capped whatever file_size says
+        assert raises(check, good, limit=10) and raises(check, good, total=10) and raises(check, good, count=3)
+        for bad in (b"not a zip", zipped([("Payments.json", "{}")]), zipped([(link, "/etc/passwd")]),
+                    zipped([("../YourLibrary.json", lib)]), zipped([("/tmp/YourLibrary.json", lib)]), zipped([("C:/YourLibrary.json", lib)]),
+                    zipped([("a\\YourLibrary.json", lib)]), zipped([("YourLibrary.json", lib), ("YourLibrary.json", lib)])):
+            assert raises(check, bad), bad
+    assert raises(download, "http://files.slack.com/x", "/nonexistent") and raises(download, "https://example.com/x", "/nonexistent")
+
+    def ev(person, fid, **kw):
+        return {"metadata": {"event_type": "spotify_export", "event_payload": {"person": person, "file_id": fid}}, **kw}
+    me, people = {"bot_id": "B1", "user_id": "U1"}, [{"name": "caleb"}, {"name": "tracey"}]
+    msgs = [ev("Caleb", "F1", ts="1.0", bot_id="B1"), ev("CALEB", "F2", ts="3.0", user="U1"),
+            ev("Caleb", "F9", ts="9.0", bot_id="B2", user="U2"), ev("Bob", "F7", ts="7.0", bot_id="B1"),
+            dict(ev("Caleb", "F8", ts="8.0", bot_id="B1"), metadata={"event_type": "other", "event_payload": {"person": "Caleb", "file_id": "F8"}}),
+            ev("Tracey", "F3", ts="2.0", bot_id="B1"), ev("tracey", "F4", ts="1.5", bot_id="B1")]
+    assert pick_exports(msgs, me, people, {}) == {"caleb": "F2", "tracey": "F3"}
+    assert pick_exports(msgs, me, people, {"tracey": "F3", "caleb": "F1"}) == {"caleb": "F2"}  # no fallback to F4
+    assert pick_exports([ev("Caleb", "F5", ts="4.0")], {"user_id": "U1"}, people, {}) == {}
+
+    with tempfile.TemporaryDirectory() as d:
+        for who in ("caleb", "tracey"):
+            os.makedirs(os.path.join(d, who))
+            with open(os.path.join(d, who, "YourLibrary.json"), "w") as f:
+                json.dump({"artists": [{"name": f"Old {who}"}]}, f)
+        zips = {"F2": good, "F3": None}
+
+        def call(method, params):
+            if method == "auth.test":
+                return {"ok": True, "bot_id": "B1", "user_id": "U1"}
+            if method == "files.info":
+                return {"ok": True, "file": {"url_private_download": "https://files.slack.com/" + params["file"]}}
+            assert params["oldest"] == "1000" and params["include_all_metadata"] == "true", params
+            if params.get("cursor") == "c2":
+                return {"ok": True, "messages": [ev("Tracey", "F3", ts="2.0", bot_id="B1")]}
+            return {"ok": True, "messages": [ev("Caleb", "F2", ts="3.0", bot_id="B1")], "response_metadata": {"next_cursor": "c2"}}
+
+        def fetch(url, dest):
+            data = zips[url.rsplit("/", 1)[1]]
+            if data is None:
+                raise urllib.error.URLError("made-up outage")
+            with open(dest, "wb") as f:
+                f.write(data)
+
+        def taken():
+            with open(os.path.join(d, TAKEN_FILE)) as f:
+                return json.load(f)
+        now = 1000 + 30 * 86400
+        failures = fetch_exports(d, people, call, fetch, now)
+        assert len(failures) == 1 and "tracey" in failures[0] and "kept the old one" in failures[0], failures
+        assert sorted(os.listdir(d)) == [".caleb.previous", TAKEN_FILE, "caleb", "tracey"], os.listdir(d)
+        assert read_export(os.path.join(d, "caleb"))[2] == ["Moby"] and read_export(os.path.join(d, ".caleb.previous"))[2] == ["Old caleb"]
+        assert read_export(os.path.join(d, "tracey"))[2] == ["Old tracey"] and taken() == {"caleb": "F2"}
+        zips["F3"] = b"not a zip"
+        failures = fetch_exports(d, people, call, fetch, now)
+        assert len(failures) == 1 and "refused" in failures[0] and taken() == {"caleb": "F2", "tracey": "F3"}, failures
+        assert read_export(os.path.join(d, "tracey"))[2] == ["Old tracey"] and not os.path.exists(os.path.join(d, ".tracey.previous"))
+        assert fetch_exports(d, people, call, fetch, now) == [] and read_export(os.path.join(d, ".caleb.previous"))[2] == ["Old caleb"]
+
+        def broken(method, params):
+            raise ValueError("Slack auth.test: invalid_auth")
+        assert fetch_exports(d, people, broken, fetch, now) == ["Spotify exports from Slack: Slack auth.test: invalid_auth"]
+        assert unmonitor_guard("caleb", read_export(os.path.join(d, "caleb")), read_export(os.path.join(d, ".caleb.previous"))) is None
+
+    empty = (Counter(), [], [])
+    three = (Counter({"A": 1, "B": 1}), [("C", "", "")], ["a"])
+    assert "no plays" in unmonitor_guard("x", empty, three) and "no plays" in unmonitor_guard("x", empty, empty)
+    assert ".x.previous" in unmonitor_guard("x", (Counter({"A": 1}), [], []), three)
+    assert unmonitor_guard("x", (Counter({"A": 1, "B": 1}), [], []), three) is None and unmonitor_guard("x", three, empty) is None
     print("self-test passed")
 
 
