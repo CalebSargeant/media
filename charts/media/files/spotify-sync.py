@@ -6,8 +6,8 @@ SLACK_CHANNEL set, each run first reads the channel's last 30 days for messages
 this same bot posted with metadata {"event_type": "spotify_export",
 "event_payload": {"person": "<name>", "file_id": "F..."}}. The newest zip per
 person that was not taken before is checked (size, file count, no unsafe paths or
-symlinks), only its YourLibrary.json and streaming history files are unpacked, and
-it replaces EXPORTS_DIR/<name>, keeping the old export as EXPORTS_DIR/.<name>.previous.
+symlinks), only its YourLibrary.json, playlist and streaming history files are unpacked,
+and it replaces EXPORTS_DIR/<name>, keeping the old export as EXPORTS_DIR/.<name>.previous.
 Taken file ids are kept in EXPORTS_DIR/.slack-taken.json; a zip that fails the
 checks is marked taken too, so it is reported once and not fetched again.
 
@@ -19,8 +19,11 @@ From each export:
 - every album holding a liked song is monitored on its own, so the artist is
   added (if needed) without monitoring the rest of their catalogue;
 - followed artists are added unmonitored;
+- the albums and artists of songs in their playlists are handled like liked songs;
 - with playlist on, liked songs already in Plex go into a "<Name> · Liked songs"
-  playlist. Songs not downloaded yet are added on a later run; nothing is removed.
+  playlist and each Spotify playlist into "<Name> · <playlist>", in Spotify's order.
+  Songs not downloaded yet are added on a later run and moved to their place; nothing
+  is removed, and only playlists with these titles are touched.
 
 Every artist from a person's export also gets that person's name as a tag
 (caleb, tracey), so Lidarr shows whose it is. Artists tagged KEEP_TAG are never
@@ -31,7 +34,7 @@ person's Plex library holds only their music. The run is idempotent, so it can
 run daily.
 
 Nobody is unmonitored in a run where anything failed, a person's export holds no
-plays, liked songs or followed artists, or it holds under half the artists of
+plays, songs or followed artists, or it holds under half the artists of
 their .previous export (remove EXPORTS_DIR/.<name>.previous to accept it).
 
 LIDARR_SETTINGS (JSON) holds Lidarr's own settings, applied at the start of each
@@ -41,6 +44,9 @@ the default delayProfile [{protocol, delay}] in order of preference, indexer
 priorities by name, config pages to merge ({naming: {renameTracks: true}}), metadata
 writers to set by name ({enable, fields}), and the download clients and connections
 that must exist (they hold keys, so they are checked, not created).
+
+With STOP_AFTER (seconds) set, lookups and artist adds stop once it has passed and
+carry on in the next run, so a first run with hundreds of artists ends cleanly.
 
 Run with --self-test to check the parsing and planning without network access.
 """
@@ -77,6 +83,8 @@ PLEX_URL = os.environ.get("PLEX_URL", "http://plex.media.svc.cluster.local:32400
 PLEX_SECTION = os.environ.get("PLEX_MUSIC_SECTION", "")
 UA = "media-spotify-sync/1.0"
 PLAY_FILES = ("StreamingHistory*.json", "Streaming_History_Audio_*.json")
+PLAYLIST = re.compile(r"Playlist\d+\.json")
+STOP_AT = time.time() + float(os.environ.get("STOP_AFTER") or "inf")
 TAKEN_FILE = ".slack-taken.json"
 ZIP_MAX = 256 << 20  # the download, and each file in it
 ZIP_TOTAL = 1 << 30
@@ -109,7 +117,12 @@ def norm(s):
 
 
 def read_export(folder):
-    """Returns (ms played per artist, liked [(artist, album, track)], followed [artist])."""
+    """Returns (ms played per artist, liked [(artist, album, track)], followed [artist], playlists [(name, songs)]).
+
+    Playlist songs are (artist, album, track) in Spotify's order; episodes, audiobooks, local files and
+    empty playlists are left out. Playlists are ordered by their first added song, so same-named ones
+    keep their order between exports.
+    """
     plays = Counter()
     for path in [p for pat in PLAY_FILES for p in glob.glob(os.path.join(folder, "**", pat), recursive=True)]:
         with open(path, encoding="utf-8") as f:
@@ -123,7 +136,17 @@ def read_export(folder):
             lib = json.load(f)
         liked += [(t["artist"], t.get("album") or "", t.get("track") or "") for t in lib.get("tracks") or [] if t.get("artist")]
         followed += [a["name"] for a in lib.get("artists") or [] if a.get("name")]
-    return plays, liked, followed
+    lists = []
+    for path in sorted(glob.glob(os.path.join(folder, "**", "Playlist*.json"), recursive=True)):
+        if not PLAYLIST.fullmatch(os.path.basename(path)):
+            continue
+        with open(path, encoding="utf-8") as f:
+            for p in json.load(f).get("playlists") or []:
+                items = [i for i in p.get("items") or [] if isinstance(i.get("track"), dict) and i["track"].get("artistName")]
+                if items:
+                    songs = [(t["artistName"], t.get("albumName") or "", t.get("trackName") or "") for t in (i["track"] for i in items)]
+                    lists.append((min(i.get("addedDate") or "" for i in items), p.get("name") or "", songs))
+    return plays, liked, followed, [(n, s) for _, n, s in sorted(lists, key=lambda x: x[0])]
 
 
 def top_artists(plays, n):
@@ -136,10 +159,10 @@ def unmonitor_guard(name, export, previous):
     export and previous: read_export results for the export and for the one it replaced.
     """
     def keys(e):
-        return {norm(a) for a in [*e[0], *(t[0] for t in e[1]), *e[2]]}
+        return {norm(a) for a in [*e[0], *(t[0] for t in e[1]), *e[2], *(t[0] for _, s in e[3] for t in s)]}
     cur, old = keys(export), keys(previous)
     if not cur:
-        return f"{name}: no plays, liked songs or followed artists in the export; not unmonitoring anyone"
+        return f"{name}: no plays, songs or followed artists in the export; not unmonitoring anyone"
     if 2 * len(cur) < len(old):
         return (f"{name}: export has {len(cur)} artists, under half of the {len(old)} in the one before; not unmonitoring "
                 f"anyone. If it is right, remove {os.path.join(EXPORTS_DIR, '.' + name + '.previous')}")
@@ -186,16 +209,18 @@ def plan(names, top, liked, mbid, artists, tag_id, keep_id):
 
 
 def plan_albums(liked, artists, albums_of):
-    """Pure: liked (artist, album) pairs to Lidarr albums.
+    """Pure: liked (artist, album) pairs to Lidarr albums, asking albums_of once per artist.
 
     Returns (albums to monitor, artists to switch on [artist], unmatched [(artist, album)]).
     An artist not in Lidarr yet is unmatched until a later run finds it.
     """
     by_name = {norm(a["artistName"]): a for a in artists}
-    monitor, switch_on, unmatched = [], {}, []
+    monitor, switch_on, unmatched, seen = [], {}, [], {}
     for artist, album in sorted({(a, b) for a, b, _ in liked if b}):
         a = by_name.get(norm(artist))
-        hit = next((x for x in albums_of(a["id"]) if norm(x["title"]) == norm(album)), None) if a else None
+        if a and a["id"] not in seen:
+            seen[a["id"]] = albums_of(a["id"])
+        hit = next((x for x in seen[a["id"]] if norm(x["title"]) == norm(album)), None) if a else None
         if hit is None:
             unmatched.append((artist, album))
             continue
@@ -206,17 +231,52 @@ def plan_albums(liked, artists, albums_of):
     return monitor, list(switch_on.values()), unmatched
 
 
-def playlist_adds(liked, tracks, existing):
-    """Pure: Plex ratingKeys of liked songs to add, and how many are not in Plex yet."""
+def playlist_keys(songs, tracks):
+    """Pure: Plex ratingKeys of songs in their order, each once, and how many songs are not in Plex yet."""
     index = {(norm(t.get("grandparentTitle")), norm(t.get("title"))): str(t["ratingKey"]) for t in tracks}
-    keys, missing = [], 0
-    for artist, _, track in liked:
+    keys, seen, missing = [], set(), 0
+    for artist, _, track in songs:
         k = index.get((norm(artist), norm(track)))
         if k is None:
             missing += 1
-        elif k not in existing and k not in keys:
+        elif k not in seen:
+            seen.add(k)
             keys.append(k)
     return keys, missing
+
+
+def moves(want, order, new):
+    """Pure: [(key, key to put it after, or None for the top)] that put the new keys where want has them.
+
+    want: keys in Spotify's order; order: the playlist's keys, with the new ones appended at the end.
+    """
+    order, placed, out = list(order), set(order) - new, []
+    for i, k in enumerate(want):
+        if k not in new:
+            continue
+        after = next((p for p in reversed(want[:i]) if p in placed), None)
+        placed.add(k)
+        cur = order.index(k)
+        order.pop(cur)
+        pos = order.index(after) + 1 if after else 0
+        order.insert(pos, k)
+        if pos != cur:
+            out.append((k, after))
+    return out
+
+
+def playlist_titles(person, names):
+    """Pure: Plex titles for the liked songs playlist, then one per Spotify playlist name, all different."""
+    out, seen = [], set()
+    for n in ["Liked songs", *names]:
+        base = f"{person} · {n.strip() or 'Playlist'}"
+        title, i = base, 1
+        while title.casefold() in seen:
+            i += 1
+            title = f"{base} ({i})"
+        seen.add(title.casefold())
+        out.append(title)
+    return out
 
 
 def person_tags(keys_by_tag, mbid):
@@ -264,37 +324,50 @@ def tag_id_of(label, create):
     return None
 
 
+def late():
+    return time.time() > STOP_AT
+
+
 def lookup_mbids(names, artists):
-    """Name to MusicBrainz id: an artist already in Lidarr first, else Lidarr's lookup."""
+    """Name to MusicBrainz id: an artist already in Lidarr first, else Lidarr's lookup.
+
+    Returns ({key: MusicBrainz id}, {MusicBrainz id: looked-up artist}). Names not looked up
+    because STOP_AFTER passed wait for the next run.
+    """
     have = {norm(a["artistName"]): a["foreignArtistId"] for a in artists}
-    found = {}
+    found, looked = {}, {}
     for k, name in names.items():
         if k in have:
             found[k] = have[k]
+            continue
+        if late():
             continue
         try:
             for r in lidarr("GET", f"artist/lookup?term={urllib.parse.quote(name)}") or []:
                 if norm(r.get("artistName")) == k:
                     found[k] = r["foreignArtistId"]
+                    looked[r["foreignArtistId"]] = r
                     break
-        except urllib.error.URLError as e:
+        except (OSError, ValueError) as e:
             print(f"lookup {name}: {e}")
-    return found
+    return found, looked
 
 
-def apply_artists(add, tag, monitor, unmonitor, tag_id, owners, labels):
+def apply_artists(add, tag, monitor, unmonitor, tag_id, owners, labels, looked):
     failures = []
     folders = lidarr("GET", "rootfolder")
     folder = next((f for f in folders if f["path"].rstrip("/") == ROOT_FOLDER.rstrip("/")), None) if ROOT_FOLDER else None
     folder = folder or (folders[0] if folders else None)
     if add and folder is None:
         sys.exit("Lidarr has no root folder")
-    for m, name, w in add:
+    for i, (m, name, w) in enumerate(add):
+        if late():
+            print(f"STOP_AFTER passed: {len(add) - i} artists left to add in the next run")
+            break
         try:
-            found = lidarr("GET", f"artist/lookup?term={urllib.parse.quote('lidarr:' + m)}")
-            if not found:
+            a = looked.get(m) or next(iter(lidarr("GET", f"artist/lookup?term={urllib.parse.quote('lidarr:' + m)}") or []), None)
+            if not a:
                 raise ValueError("not found in Lidarr metadata")
-            a = found[0]
             path = home(folders, sorted(labels[t] for t in owners.get(m, ()) if t in labels)) or folder["path"]
             base = next(f for f in folders if f["path"] == path)
             a.update(
@@ -304,12 +377,12 @@ def apply_artists(add, tag, monitor, unmonitor, tag_id, owners, labels):
                 monitorNewItems="all" if w else "none", tags=[tag_id, *sorted(owners.get(m, ()))],
                 addOptions={"monitor": "all" if w else "none", "searchForMissingAlbums": w})
             lidarr("POST", "artist", a)
-        except (urllib.error.URLError, ValueError, KeyError) as e:
+        except (OSError, ValueError, KeyError) as e:
             failures.append(f"add {name}: {e}")
     if tag:
         try:
             lidarr("PUT", "artist/editor", {"artistIds": [a["id"] for a in tag], "tags": [tag_id], "applyTags": "add"})
-        except urllib.error.URLError as e:
+        except (OSError, ValueError) as e:
             failures.append(f"tag {len(tag)} artists: {e}")
     for group, mode in ((monitor, "all"), (unmonitor, "none")):
         for i in range(0, len(group), 50):
@@ -318,27 +391,34 @@ def apply_artists(add, tag, monitor, unmonitor, tag_id, owners, labels):
                 lidarr("POST", "albumstudio", {
                     "artist": [{"id": a["id"], "monitored": mode == "all"} for a in batch],
                     "monitoringOptions": {"monitor": mode}, "monitorNewItems": mode})
-            except urllib.error.URLError as e:
+            except (OSError, ValueError) as e:
                 failures.append(f"set monitor={mode} on {len(batch)} artists: {e}")
     for a in monitor:
         try:
             lidarr("POST", "command", {"name": "ArtistSearch", "artistId": a["id"]})
-        except urllib.error.URLError as e:
+        except (OSError, ValueError) as e:
             failures.append(f"search {a['artistName']}: {e}")
     return failures
 
 
-def apply_albums(monitor, switch_on):
-    failures = []
+def apply_albums(monitor, switch_on, size=50):
+    """Switches the artists on, then monitors and searches the albums, size at a time. Returns failures.
+
+    Albums left unmonitored by a failure are planned again in the next run.
+    """
     try:
-        if switch_on:
-            lidarr("PUT", "artist/editor", {"artistIds": [a["id"] for a in switch_on], "monitored": True, "monitorNewItems": "none"})
-        if monitor:
-            ids = [x["id"] for x in monitor]
+        for i in range(0, len(switch_on), size):
+            lidarr("PUT", "artist/editor", {"artistIds": [a["id"] for a in switch_on[i:i + size]], "monitored": True, "monitorNewItems": "none"})
+    except (OSError, ValueError) as e:
+        return [f"switch on {len(switch_on)} artists for their albums: {e}"]
+    failures = []
+    for i in range(0, len(monitor), size):
+        ids = [x["id"] for x in monitor[i:i + size]]
+        try:
             lidarr("PUT", "album/monitor", {"albumIds": ids, "monitored": True})
             lidarr("POST", "command", {"name": "AlbumSearch", "albumIds": ids})
-    except urllib.error.URLError as e:
-        failures.append(f"monitor {len(monitor)} liked albums: {e}")
+        except (OSError, ValueError) as e:
+            failures.append(f"monitor {len(ids)} albums: {e}")
     return failures
 
 
@@ -350,8 +430,18 @@ def plex_token(name):
     return os.environ.get("PLEX_TOKEN_" + re.sub(r"[^A-Z0-9]", "_", name.upper())) or os.environ.get("PLEX_TOKEN", "")
 
 
-def sync_playlist(name, liked):
-    """Returns (tracks added, liked songs not in Plex yet)."""
+def playlist_items(pl, token):
+    """[(playlistItemID, ratingKey)] of a Plex playlist, in its order."""
+    items = plex("GET", f"/playlists/{pl['ratingKey']}/items", token)["MediaContainer"].get("Metadata", [])
+    return [(str(t["playlistItemID"]), str(t["ratingKey"])) for t in items]
+
+
+def sync_playlists(name, lists):
+    """Keeps a Plex playlist per (title, songs) in name's own Plex account, in the songs' order.
+
+    Songs that reach Plex on a later run are added and moved to their place; nothing is removed.
+    Returns ([(title, songs added, songs not in Plex yet)], failures).
+    """
     token = plex_token(name)
     if not token:
         raise ValueError("no PLEX_TOKEN")
@@ -360,52 +450,68 @@ def sync_playlist(name, liked):
     if section is None:
         raise ValueError("no Plex music library")
     tracks = plex("GET", f"/library/sections/{section}/all?type=10", token)["MediaContainer"].get("Metadata", [])
-    title = f"{name} · Liked songs"
-    lists = plex("GET", "/playlists?playlistType=audio", token)["MediaContainer"].get("Metadata", [])
-    pl = next((p for p in lists if p["title"] == title), None)
-    existing = set()
-    if pl:
-        items = plex("GET", f"/playlists/{pl['ratingKey']}/items", token)["MediaContainer"].get("Metadata", [])
-        existing = {str(t["ratingKey"]) for t in items}
-    keys, missing = playlist_adds(liked, tracks, existing)
-    if keys and not DRY_RUN:
-        machine = plex("GET", "/identity", token)["MediaContainer"]["machineIdentifier"]
-        for i in range(0, len(keys), 100):
-            uri = urllib.parse.quote(f"server://{machine}/com.plexapp.plugins.library/library/metadata/{','.join(keys[i:i + 100])}", safe="")
-            if pl is None:
-                pl = plex("POST", f"/playlists?type=audio&smart=0&title={urllib.parse.quote(title)}&uri={uri}", token)["MediaContainer"]["Metadata"][0]
-            else:
-                plex("PUT", f"/playlists/{pl['ratingKey']}/items?uri={uri}", token)
-    return len(keys), missing
+    have = {p["title"]: p for p in plex("GET", "/playlists?playlistType=audio", token)["MediaContainer"].get("Metadata", [])}
+    machine, done, failures = None, [], []
+    for title, songs in lists:
+        try:
+            want, missing = playlist_keys(songs, tracks)
+            pl = have.get(title)
+            order = [k for _, k in playlist_items(pl, token)] if pl else []
+            inside = set(order)
+            add = [k for k in want if k not in inside]
+            if add and not DRY_RUN:
+                machine = machine or plex("GET", "/identity", token)["MediaContainer"]["machineIdentifier"]
+                for i in range(0, len(add), 100):
+                    uri = urllib.parse.quote(f"server://{machine}/com.plexapp.plugins.library/library/metadata/{','.join(add[i:i + 100])}", safe="")
+                    if pl is None:
+                        pl = plex("POST", f"/playlists?type=audio&smart=0&title={urllib.parse.quote(title)}&uri={uri}", token)["MediaContainer"]["Metadata"][0]
+                    else:
+                        plex("PUT", f"/playlists/{pl['ratingKey']}/items?uri={uri}", token)
+                if order:
+                    items, ids = playlist_items(pl, token), {}
+                    for item, k in items:
+                        ids.setdefault(k, item)
+                    for k, after in moves(want, [k for _, k in items], set(add)):
+                        plex("PUT", f"/playlists/{pl['ratingKey']}/items/{ids[k]}/move" + (f"?after={ids[after]}" if after else ""), token)
+            done.append((title, len(add), missing))
+        except (OSError, ValueError, KeyError) as e:
+            failures.append(f"{title}: {e}")
+    return done, failures
 
 
-def names_line(items, limit=40):
+def names_line(items, limit=10):
     shown = ", ".join(items[:limit])
     return shown + (f" +{len(items) - limit} more" if len(items) > limit else "")
 
 
-def message(add, monitor, unmonitor, albums, unmatched, playlists, failures):
+def message(add, monitor, unmonitor, albums, unmatched, playlists, failures, left=()):
+    """playlists: [(person, title, songs added, songs not in Plex yet)]; left: names of artists still to add."""
     started = sorted([n for _, n, w in add if w] + [a["artistName"] for a in monitor])
     stopped = sorted(a["artistName"] for a in unmonitor)
     added = sorted(n for _, n, w in add if not w)
+    per = {}
+    for who, _, k, m in playlists:
+        n, a, w = per.get(who, (0, 0, 0))
+        per[who] = (n + (k > 0), a + k, w + m)
     sections = [
         ("Monitoring now", started),
         ("Stopped monitoring", stopped),
-        (f"Added {len(added)} artists, not monitored", added),
-        ("Liked albums now monitored", sorted(f"{x.get('artistName') or ''} - {x['title']}".lstrip(" -") for x in albums)),
-        ("Liked albums not found in Lidarr", [f"{a} - {b}" for a, b in unmatched]),
-        ("Playlists", [f"{n}: +{k} songs ({m} not in Plex yet)" for n, k, m in playlists if k]),
+        ("Added, not monitored", added),
+        ("Still to add, next run", sorted(left)),
+        ("Albums now monitored", sorted(f"{x.get('artistName') or ''} - {x['title']}".lstrip(" -") for x in albums)),
+        ("Albums not in Lidarr yet", [f"{a} - {b}" for a, b in unmatched]),
+        ("Playlists", [f"{who}: +{a} songs in {n} playlists, {w} waiting for Plex" for who, (n, a, w) in per.items() if a]),
         ("Failed", failures),
     ]
     head = "Music · Spotify exports" + (" (dry run)" if DRY_RUN else "")
     blocks = [{"type": "header", "text": {"type": "plain_text", "text": head}}]
     for title, items in sections:
         if items:
-            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*{title}*\n{names_line(items)}"[:3000]}})
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*{title}* ({len(items)})\n{names_line(items)}"[:3000]}})
     blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text":
         f"From each person's Spotify data export. Tag an artist `{KEEP_TAG}` in Lidarr to keep it as it is."}]})
-    text = f"{head}: monitoring {len(started)} more artists, stopped {len(stopped)}, {len(albums)} liked albums"
-    changed = any(items for title, items in sections if title != "Liked albums not found in Lidarr")
+    text = f"{head}: monitoring {len(started)} more artists, stopped {len(stopped)}, {len(albums)} albums"
+    changed = any(items for title, items in sections if title != "Albums not in Lidarr yet")
     return text, blocks, changed
 
 
@@ -501,10 +607,10 @@ def check_zip(path, limit=ZIP_MAX, total=ZIP_TOTAL, count=ZIP_MEMBERS):
             raise BadExport(f"{n!r} is a symlink or over {limit} bytes")
         seen.add(n)
         base = n.rsplit("/", 1)[-1]
-        if base == "YourLibrary.json" or any(fnmatch.fnmatchcase(base, p) for p in PLAY_FILES):
+        if base == "YourLibrary.json" or PLAYLIST.fullmatch(base) or any(fnmatch.fnmatchcase(base, p) for p in PLAY_FILES):
             keep.append(n)
     if not keep:
-        raise BadExport("no YourLibrary.json or streaming history in it")
+        raise BadExport("no YourLibrary.json, playlists or streaming history in it")
     return keep
 
 
@@ -649,7 +755,7 @@ def apply_settings(cfg):
                                               "defaultMonitorOption": "all", "defaultNewItemMonitorOption": "all", "defaultTags": []})
             elif pid and f["defaultQualityProfileId"] != pid:
                 lidarr("PUT", f"rootfolder/{f['id']}", dict(f, defaultQualityProfileId=pid))
-        except urllib.error.URLError as e:
+        except (OSError, ValueError) as e:
             failures.append(f"root folder {path} (the folder must exist and be writable by Lidarr): {e}")
     if cfg.get("delayProfile"):
         d = next(x for x in lidarr("GET", "delayprofile") if not x["tags"])
@@ -697,24 +803,27 @@ def main():
         failures += apply_settings(LIDARR_SETTINGS)
     for p in PEOPLE:
         folder = os.path.join(EXPORTS_DIR, p["name"])
-        plays, liked, followed = read_export(folder)
+        export = read_export(folder)
+        plays, liked, followed, lists = export
         n = int(p.get("topN") or 0)
-        why = unmonitor_guard(p["name"], (plays, liked, followed), read_export(os.path.join(EXPORTS_DIR, f".{p['name']}.previous")))
+        why = unmonitor_guard(p["name"], export, read_export(os.path.join(EXPORTS_DIR, f".{p['name']}.previous")))
         if why or (n and not plays):
             failures.append(why or f"{p['name']}: no streaming history in {folder}; not unmonitoring anyone")
         best = top_artists(plays, n) if n else []
-        print(f"{p['name']}: {len(plays)} artists played, {len(liked)} liked songs, {len(followed)} followed")
-        for name in best + [a for a, _, _ in liked] + followed:
+        songs = liked + [t for _, s in lists for t in s]
+        print(f"{p['name']}: {len(plays)} artists played, {len(liked)} liked songs, {len(lists)} playlists, {len(followed)} followed")
+        mine = best + [a for a, _, _ in songs] + followed
+        for name in mine:
             names.setdefault(norm(name), name)
         top |= {norm(a) for a in best}
         pid = tag_id_of(p["name"].lower(), create=True)
         if pid is not None:
             labels[pid] = p["name"].lower()
-            keys_by_tag.setdefault(pid, set()).update(norm(n) for n in best + [a for a, _, _ in liked] + followed)
-        liked_keys |= {norm(a) for a, _, _ in liked}
-        people.append((p, liked))
+            keys_by_tag.setdefault(pid, set()).update(norm(n) for n in mine)
+        liked_keys |= {norm(a) for a, _, _ in songs}
+        people.append((p, liked, lists, songs))
     artists = lidarr("GET", "artist")
-    mbid = lookup_mbids(names, artists)
+    mbid, looked = lookup_mbids(names, artists)
     tag_id = tag_id_of(TAG, create=True)
     keep_id = tag_id_of(KEEP_TAG, create=False)
     add, tag, monitor, unmonitor, unmapped = plan(names, top, liked_keys, mbid, artists, tag_id, keep_id)
@@ -722,41 +831,51 @@ def main():
         unmonitor = []
     print(f"{len(names)} artists, {len(top)} top, {len(mbid)} mapped; add {len(add)}, tag {len(tag)}, "
           f"monitor {len(monitor)}, unmonitor {len(unmonitor)}, unmapped {len(unmapped)}" + (" (dry run)" if DRY_RUN else ""))
+    left = []
     if not DRY_RUN:
         owners = person_tags(keys_by_tag, mbid)
-        failures += apply_artists(add, tag, monitor, unmonitor, tag_id, owners, labels)
+        failures += apply_artists(add, tag, monitor, unmonitor, tag_id, owners, labels, looked)
         artists = lidarr("GET", "artist")
+        have = {a["foreignArtistId"] for a in artists}
+        left, add = [n for m, n, _ in add if m not in have], [x for x in add if x[0] in have]
         for t, ids in tag_people(owners, artists).items():
             try:
                 lidarr("PUT", "artist/editor", {"artistIds": ids, "tags": [t], "applyTags": "add"})
-            except urllib.error.URLError as e:
+            except (OSError, ValueError) as e:
                 failures.append(f"person tag {t} on {len(ids)} artists: {e}")
         artists = lidarr("GET", "artist")
         for path, ids in placement(artists, labels, lidarr("GET", "rootfolder")).items():
             try:
                 lidarr("PUT", "artist/editor", {"artistIds": ids, "rootFolderPath": path, "moveFiles": True})
-            except urllib.error.URLError as e:
+            except (OSError, ValueError) as e:
                 failures.append(f"move {len(ids)} artists to {path}: {e}")
-    all_liked = [t for _, liked in people for t in liked]
-    albums, switch_on, unmatched = plan_albums(all_liked, artists, lambda i: lidarr("GET", f"album?artistId={i}"))
+    def albums_of(i):
+        try:
+            return lidarr("GET", f"album?artistId={i}")
+        except (OSError, ValueError) as e:
+            failures.append(f"albums of artist {i}: {e}")
+            return []
+    albums, switch_on, unmatched = plan_albums([t for *_, songs in people for t in songs], artists, albums_of)
     names_by_id = {a["id"]: a["artistName"] for a in artists}
     for x in albums:
         x.setdefault("artistName", names_by_id.get(x.get("artistId"), ""))
-    print(f"liked albums: monitor {len(albums)}, not found {len(unmatched)}")
+    print(f"albums: monitor {len(albums)}, not found {len(unmatched)}")
     if not DRY_RUN:
         failures += apply_albums(albums, switch_on)
     playlists = []
-    for p, liked in people:
+    for p, liked, lists, _ in people:
         if p.get("playlist"):
             try:
-                k, m = sync_playlist(p["name"], liked)
-                playlists.append((p["name"], k, m))
-                print(f"{p['name']} playlist: +{k}, {m} not in Plex yet")
-            except (urllib.error.URLError, ValueError, KeyError) as e:
-                failures.append(f"{p['name']} playlist: {e}")
+                titles = playlist_titles(p["name"], [n for n, _ in lists])
+                done, errs = sync_playlists(p["name"], list(zip(titles, [liked, *(s for _, s in lists)])))
+                playlists += [(p["name"], *d) for d in done]
+                failures += [f"{p['name']} playlist {e}" for e in errs]
+                print(f"{p['name']} playlists: {len(done)} synced, +{sum(d[1] for d in done)} songs")
+            except (OSError, ValueError, KeyError) as e:
+                failures.append(f"{p['name']} playlists: {e}")
     for f in failures:
         print(f"FAILED {f}")
-    text, blocks, changed = message(add, monitor, unmonitor, albums, unmatched, playlists, failures)
+    text, blocks, changed = message(add, monitor, unmonitor, albums, unmatched, playlists, failures, left)
     if changed:
         slack(text, blocks)
     sys.exit(1 if failures else 0)
@@ -779,11 +898,29 @@ def self_test():
             json.dump({"tracks": [{"artist": "Radiohead", "album": "OK Computer", "track": "Airbag", "uri": "spotify:track:1"},
                                   {"artist": "Radiohead", "album": "OK Computer", "track": "Lucky", "uri": "spotify:track:2"}],
                        "artists": [{"name": "Portishead", "uri": "spotify:artist:3"}]}, f)
-        plays, liked, followed = read_export(d)
+        with open(os.path.join(d, "Playlist1.json"), "w") as f:
+            json.dump({"playlists": [
+                {"name": "Road trip", "lastModifiedDate": "2025-01-02", "collaborators": [], "description": None, "numberOfFollowers": 0,
+                 "items": [{"track": {"trackName": "Teardrop", "artistName": "Massive Attack", "albumName": "Mezzanine", "trackUri": "spotify:track:4"},
+                            "episode": None, "audiobook": None, "localTrack": None, "addedDate": "2024-06-01"},
+                           {"track": None, "episode": {"episodeName": "Made up"}, "audiobook": None, "localTrack": None, "addedDate": "2024-06-02"},
+                           {"track": None, "episode": None, "audiobook": None, "localTrack": {"uri": "spotify:local:x"}, "addedDate": "2024-06-03"}]},
+                {"name": "Empty", "items": [{"track": None, "episode": {"episodeName": "Only a podcast"}, "addedDate": "2020-01-01"}]}]}, f)
+        with open(os.path.join(d, "Playlist2.json"), "w") as f:
+            json.dump({"playlists": [{"name": "Road trip", "items": [{"track": {"trackName": "Glory Box", "artistName": "Portishead",
+                                                                                   "albumName": "Dummy"}, "addedDate": "2023-01-01"},
+                                                                        {"track": {"trackName": "Roads", "artistName": "Portishead",
+                                                                                   "albumName": "Dummy"}, "addedDate": "2023-02-01"}]}]}, f)
+        with open(os.path.join(d, "PlaylistNotes.json"), "w") as f:
+            f.write("not json, and not a playlist file")
+        plays, liked, followed, lists = read_export(d)
     assert plays == Counter({"Radiohead": 350000, "Björk": 300000}), plays
     assert top_artists(plays, 1) == ["Radiohead"] and top_artists(plays, 5) == ["Radiohead", "Björk"]
     assert len(liked) == 2 and followed == ["Portishead"]
-    assert read_export("/nonexistent") == (Counter(), [], [])
+    # same-named playlists stay apart, oldest first; episodes, local files and empty playlists are left out
+    assert lists == [("Road trip", [("Portishead", "Dummy", "Glory Box"), ("Portishead", "Dummy", "Roads")]),
+                     ("Road trip", [("Massive Attack", "Mezzanine", "Teardrop")])], lists
+    assert read_export("/nonexistent") == (Counter(), [], [], [])
 
     assert norm("Björk") == "bjork" and norm("Simon & Garfunkel") == norm("Simon and Garfunkel")
     assert norm("Airbag - Remastered 2017") == norm("Airbag") == norm("Airbag (Live)")
@@ -831,19 +968,29 @@ def self_test():
 
     albums = {6: [{"id": 60, "title": "OK Computer (Remastered)", "monitored": False}, {"id": 61, "title": "Kid A", "monitored": False}]}
     lib = [{"id": 6, "artistName": "Radiohead", "monitored": False}]
+    asked = []
+    mon, on, missing = plan_albums(liked + [("Nobody", "Nothing", "x"), ("Radiohead", "", "single"), ("Radiohead", "Kid A", "Idioteque")],
+                                   [dict(lib[0])], lambda i: asked.append(i) or albums[i])
+    assert [x["id"] for x in mon] == [61, 60] and asked == [6], (mon, asked)  # one album lookup per artist
     mon, on, missing = plan_albums(liked + [("Nobody", "Nothing", "x"), ("Radiohead", "", "single")], lib, lambda i: albums[i])
     assert [x["id"] for x in mon] == [60] and [a["id"] for a in on] == [6] and missing == [("Nobody", "Nothing")], (mon, on, missing)
 
     tracks = [{"ratingKey": 1, "title": "Airbag", "grandparentTitle": "Radiohead"},
               {"ratingKey": 2, "title": "Lucky (Remastered)", "grandparentTitle": "Radiohead"}]
-    assert playlist_adds(liked, tracks, set()) == (["1", "2"], 0)
-    assert playlist_adds(liked, tracks, {"1"}) == (["2"], 0)
-    assert playlist_adds([("X", "", "Y")], tracks, set()) == ([], 1)
+    assert playlist_keys(liked + liked[:1], tracks) == (["1", "2"], 0)
+    assert playlist_keys([("X", "", "Y"), liked[1]], tracks) == (["2"], 1)
+    assert moves(list("abcd"), list("adbc"), {"b", "c"}) == [("b", "a"), ("c", "b")]
+    assert moves(list("abc"), list("abc"), {"c"}) == [] and moves(list("xa"), list("ax"), {"x"}) == [("x", None)]
+    assert playlist_titles("ann", ["Mix", "mix", "Liked Songs", "", "Mix"]) == [
+        "ann · Liked songs", "ann · Mix", "ann · mix (2)", "ann · Liked Songs (2)", "ann · Playlist", "ann · Mix (3)"]
 
     text, blocks, changed = message([("m1", "Top", True), ("m3", "Followed", False)], [], [], [], [("A", "B")], [], [])
     assert changed and "Top" in blocks[1]["text"]["text"] and "Followed" in blocks[2]["text"]["text"]
-    assert not message([], [], [], [], [("A", "B")], [("Ann", 0, 3)], [])[2]  # nothing new, no post
-    assert names_line([str(i) for i in range(45)]).endswith("+5 more")
+    assert not message([], [], [], [], [("A", "B")], [("ann", "ann · Mix", 0, 3)], [])[2]  # nothing new, no post
+    _, blocks, _ = message([], [], [], [], [], [("ann", "ann · Liked songs", 2, 1), ("ann", "ann · Mix", 3, 0), ("bo", "bo · X", 0, 4)], [], ["Left"])
+    assert [b["text"]["text"] for b in blocks[1:3]] == ["*Still to add, next run* (1)\nLeft",
+                                                        "*Playlists* (1)\nann: +5 songs in 2 playlists, 1 waiting for Plex"], blocks
+    assert names_line([str(i) for i in range(45)]).endswith("+35 more")
     fields = [{"name": "albumImages", "value": False}, {"name": "albumMetadata", "value": True}]
     assert writer_fields(fields, {"albumImages": True}) == [{"name": "albumImages", "value": True}, fields[1]]
 
@@ -864,7 +1011,7 @@ def self_test():
 
     lib = json.dumps({"tracks": [{"artist": "Air", "album": "Moon Safari", "track": "Talisman"}], "artists": [{"name": "Moby"}]})
     good = zipped([("Spotify Account Data/", ""), ("Spotify Account Data/YourLibrary.json", lib),
-                   ("Spotify Account Data/StreamingHistory_music_0.json", "[]"),
+                   ("Spotify Account Data/StreamingHistory_music_0.json", "[]"), ("Spotify Account Data/Playlist1.json", '{"playlists": []}'),
                    ("Spotify Account Data/Payments.json", '{"card": "made up"}'), ("Spotify Account Data/Userdata.json", '{"address": "made up"}')])
     link = zipfile.ZipInfo("YourLibrary.json")
     link.external_attr = (stat.S_IFLNK | 0o777) << 16
@@ -879,7 +1026,9 @@ def self_test():
         out = os.path.join(d, "out")
         unpack(z, check(good), out)
         got = sorted(os.path.relpath(os.path.join(r, f), out) for r, _, fs in os.walk(out) for f in fs)
-        assert got == ["Spotify Account Data/StreamingHistory_music_0.json", "Spotify Account Data/YourLibrary.json"], got
+        assert got == ["Spotify Account Data/Playlist1.json", "Spotify Account Data/StreamingHistory_music_0.json",
+                       "Spotify Account Data/YourLibrary.json"], got
+        assert check(zipped([("Playlist12.json", "{}")])) == ["Playlist12.json"]
         assert raises(unpack, z, check(good), os.path.join(d, "out2"), limit=5)  # reads are capped whatever file_size says
         assert raises(check, good, limit=10) and raises(check, good, total=10) and raises(check, good, count=3)
         for bad in (b"not a zip", zipped([("Payments.json", "{}")]), zipped([(link, "/etc/passwd")]),
@@ -943,11 +1092,78 @@ def self_test():
         assert fetch_exports(d, people, broken, fetch, now) == ["Spotify exports from Slack: Slack auth.test: invalid_auth"]
         assert unmonitor_guard("caleb", read_export(os.path.join(d, "caleb")), read_export(os.path.join(d, ".caleb.previous"))) is None
 
-    empty = (Counter(), [], [])
-    three = (Counter({"A": 1, "B": 1}), [("C", "", "")], ["a"])
+    empty = (Counter(), [], [], [])
+    three = (Counter({"A": 1, "B": 1}), [("C", "", "")], ["a"], [])
     assert "no plays" in unmonitor_guard("x", empty, three) and "no plays" in unmonitor_guard("x", empty, empty)
-    assert ".x.previous" in unmonitor_guard("x", (Counter({"A": 1}), [], []), three)
-    assert unmonitor_guard("x", (Counter({"A": 1, "B": 1}), [], []), three) is None and unmonitor_guard("x", three, empty) is None
+    assert ".x.previous" in unmonitor_guard("x", (Counter({"A": 1}), [], [], []), three)
+    assert unmonitor_guard("x", (Counter({"A": 1, "B": 1}), [], [], []), three) is None and unmonitor_guard("x", three, empty) is None
+    assert unmonitor_guard("x", (Counter(), [], [], [("Mix", [("A", "", ""), ("B", "", "")])]), three) is None  # playlist artists count
+
+    g, calls = globals(), []
+    saved = {k: g[k] for k in ("lidarr", "plex", "plex_token", "DRY_RUN", "STOP_AT")}
+
+    def fake_lidarr(method, path, body=None):
+        calls.append((method, path, body))
+        if path == "rootfolder":
+            return [{"path": "/music", "defaultQualityProfileId": 1, "defaultMetadataProfileId": 2}]
+        if path == "artist/lookup?term=lidarr%3Am2" or (path == "command" and body["albumIds"][0] == 50):
+            raise TimeoutError("The read operation timed out")
+        if path.startswith("artist/lookup"):
+            return [{"foreignArtistId": "m3"}]
+    try:
+        g["lidarr"] = fake_lidarr
+        failures = apply_albums([{"id": i} for i in range(120)], [{"id": 1}])
+        assert failures == ["monitor 50 albums: The read operation timed out"], failures  # one batch fails, the rest go on
+        assert [len(b["albumIds"]) for _, p, b in calls if p == "command"] == [50, 50, 20], calls
+        calls.clear()
+        add = [("m1", "One", False), ("m2", "Two", False), ("m3", "Three", True)]
+        failures = apply_artists(add, [], [], [], 7, {}, {}, {"m1": {"foreignArtistId": "m1"}})
+        assert failures == ["add Two: The read operation timed out"], failures
+        posted = [b for m, _, b in calls if m == "POST"]
+        assert [(b["foreignArtistId"], b["monitored"], b["rootFolderPath"]) for b in posted] == [("m1", False, "/music"), ("m3", True, "/music")]
+        assert not any(p == "artist/lookup?term=lidarr%3Am1" for _, p, _ in calls)  # the name lookup is reused
+        calls.clear()
+        g["STOP_AT"] = 0
+        assert apply_artists(add, [], [], [], 7, {}, {}, {}) == [] and not any(m == "POST" for m, _, _ in calls)
+        assert lookup_mbids({"new": "New"}, []) == ({}, {})  # out of time: left for the next run
+
+        tracks = [{"ratingKey": 11, "title": "a", "grandparentTitle": "A"}, {"ratingKey": 12, "title": "b", "grandparentTitle": "A"},
+                  {"ratingKey": 13, "title": "c", "grandparentTitle": "B"}, {"ratingKey": 14, "title": "d", "grandparentTitle": "C"}]
+        state, ids = {"100": [("1", "11"), ("2", "13")]}, iter(range(3, 999))
+
+        def fake_plex(method, path, token):
+            u = urllib.parse.urlsplit(path)
+            q = dict(urllib.parse.parse_qsl(u.query))
+            keys = q["uri"].rsplit("/", 1)[1].split(",") if "uri" in q else []
+            parts = u.path.split("/")
+            if u.path == "/library/sections":
+                return {"MediaContainer": {"Directory": [{"key": "1", "type": "artist"}]}}
+            if u.path == "/library/sections/1/all":
+                return {"MediaContainer": {"Metadata": tracks}}
+            if u.path == "/identity":
+                return {"MediaContainer": {"machineIdentifier": "m"}}
+            if u.path == "/playlists" and method == "GET":
+                return {"MediaContainer": {"Metadata": [{"title": "ann · Liked songs", "ratingKey": "100"}]}}
+            if u.path == "/playlists" and method == "POST":
+                state["200"] = [(str(next(ids)), k) for k in keys]
+                return {"MediaContainer": {"Metadata": [{"ratingKey": "200", "title": q["title"]}]}}
+            items = state[parts[2]]
+            if parts[3:] == ["items"] and method == "GET":
+                return {"MediaContainer": {"Metadata": [{"playlistItemID": int(i), "ratingKey": k} for i, k in items]}}
+            if parts[3:] == ["items"] and method == "PUT":
+                items += [(str(next(ids)), k) for k in keys]
+                return {}
+            assert parts[5:] == ["move"] and method == "PUT", path
+            item = next(x for x in items if x[0] == parts[4])
+            items.remove(item)
+            items.insert(next(n + 1 for n, x in enumerate(items) if x[0] == q["after"]) if "after" in q else 0, item)
+            return {}
+        g.update(plex=fake_plex, plex_token=lambda n: "made-up", DRY_RUN=False)
+        lists = [("ann · Liked songs", [("A", "", "a"), ("A", "", "b"), ("Z", "", "z"), ("B", "", "c")]), ("ann · Mix", [("C", "", "d"), ("A", "", "a")])]
+        assert sync_playlists("ann", lists) == ([("ann · Liked songs", 1, 1), ("ann · Mix", 2, 0)], [])
+        assert [k for _, k in state["100"]] == ["11", "12", "13"] and [k for _, k in state["200"]] == ["14", "11"], state
+    finally:
+        g.update(saved)
     print("self-test passed")
 
 
