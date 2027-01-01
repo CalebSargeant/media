@@ -37,6 +37,9 @@ Nobody is unmonitored in a run where anything failed, a person's export holds no
 plays, songs or followed artists, or it holds under half the artists of
 their .previous export (remove EXPORTS_DIR/.<name>.previous to accept it).
 
+When several artists share a name, the one they play is told apart by the Spotify id or the titles in
+the export. ARTIST_IDS (JSON, {artist name: MusicBrainz id}) settles a name by hand.
+
 LIDARR_SETTINGS (JSON) holds Lidarr's own settings, applied at the start of each
 run: a qualityProfile {name, allowed, cutoff} made the default of every rootFolder,
 a metadataProfile {name, primaryTypes} limiting which release types are listed,
@@ -91,6 +94,9 @@ ZIP_TOTAL = 1 << 30
 ZIP_MEMBERS = 2000
 
 
+ARTIST_IDS = {}  # {artist key: MusicBrainz id}, filled below norm()
+
+
 def http(method, url, body=None, headers=None):
     h = {"User-Agent": UA, "Accept": "application/json", **(headers or {})}
     data = None
@@ -114,6 +120,9 @@ def norm(s):
     s = re.sub(r"\s+-\s+.*$", "", s)
     s = s.replace("&", " and ")
     return re.sub(r"[^a-z0-9]+", "", s)
+
+
+ARTIST_IDS.update({norm(k): v for k, v in json.loads(os.environ.get("ARTIST_IDS") or "{}").items()})
 
 
 def read_export(folder):
@@ -147,6 +156,30 @@ def read_export(folder):
                     songs = [(t["artistName"], t.get("albumName") or "", t.get("trackName") or "") for t in (i["track"] for i in items)]
                     lists.append((min(i.get("addedDate") or "" for i in items), p.get("name") or "", songs))
     return plays, liked, followed, [(n, s) for _, n, s in sorted(lists, key=lambda x: x[0])]
+
+
+def read_hints(folder, hints):
+    """Adds what tells same-named artists apart to hints {artist key: {"spotify": id, "titles": Counter}}."""
+    def titles(artist, *names):
+        for t in names:
+            if artist and t:
+                hints.setdefault(norm(artist), {}).setdefault("titles", Counter())[t] += 1
+    for path in glob.glob(os.path.join(folder, "**", "*.json"), recursive=True):
+        base = os.path.basename(path)
+        if base != "YourLibrary.json" and not any(fnmatch.fnmatchcase(base, p) for p in PLAY_FILES):
+            continue
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if base != "YourLibrary.json":
+            for p in data:
+                titles(p.get("artistName") or p.get("master_metadata_album_artist_name"),
+                       p.get("trackName") or p.get("master_metadata_track_name"), p.get("master_metadata_album_album_name"))
+            continue
+        for t in data.get("tracks") or []:
+            titles(t.get("artist"), t.get("album"))
+        for a in data.get("artists") or []:
+            if a.get("name") and a.get("uri"):
+                hints.setdefault(norm(a["name"]), {})["spotify"] = a["uri"].rsplit(":", 1)[-1]
 
 
 def top_artists(plays, n):
@@ -216,7 +249,7 @@ def plan_albums(liked, artists, albums_of):
     """
     by_name = {norm(a["artistName"]): a for a in artists}
     monitor, switch_on, unmatched, seen = [], {}, [], {}
-    for artist, album in sorted({(a, b) for a, b, _ in liked if b}):
+    for artist, album in sorted({(a, b) for a, b, _ in liked if norm(a) and norm(b)}):
         a = by_name.get(norm(artist))
         if a and a["id"] not in seen:
             seen[a["id"]] = albums_of(a["id"])
@@ -328,9 +361,31 @@ def late():
     return time.time() > STOP_AT
 
 
-def lookup_mbids(names, artists):
+def pick_artist(name, same, hint, albums_named):
+    """Which of Lidarr's same-named artists is the one they play: by Spotify id, else by release titles they
+    know, else the first. albums_named(title) looks up releases in Lidarr."""
+    if len(same) < 2:
+        return same[0] if same else None
+    sid = hint.get("spotify")
+    for a in same:
+        if sid and any(re.search(rf"/artist/{re.escape(sid)}(\W|$)", x.get("url") or "") for x in a.get("links") or []):
+            return a
+    ids, hits = {a["foreignArtistId"] for a in same}, Counter()
+    for title, _ in (hint.get("titles") or Counter()).most_common(6):
+        for x in albums_named(title):
+            i = (x.get("artist") or {}).get("foreignArtistId") or x.get("foreignArtistId")
+            if i in ids and norm(x.get("title")) == norm(title):
+                hits[i] += 1
+                break
+    best = hits.most_common(1)[0][0] if hits else same[0]["foreignArtistId"]
+    print(f"{name}: {len(same)} artists have this name; took {best}" + ("" if hits else ", nothing tells them apart"))
+    return next(a for a in same if a["foreignArtistId"] == best)
+
+
+def lookup_mbids(names, artists, hints=None):
     """Name to MusicBrainz id: an artist already in Lidarr first, else Lidarr's lookup.
 
+    ARTIST_IDS settles a name by hand; hints (read_hints) tell same-named artists apart.
     Returns ({key: MusicBrainz id}, {MusicBrainz id: looked-up artist}). Names not looked up
     because STOP_AFTER passed wait for the next run.
     """
@@ -343,11 +398,14 @@ def lookup_mbids(names, artists):
         if late():
             continue
         try:
-            for r in lidarr("GET", f"artist/lookup?term={urllib.parse.quote(name)}") or []:
-                if norm(r.get("artistName")) == k:
-                    found[k] = r["foreignArtistId"]
-                    looked[r["foreignArtistId"]] = r
-                    break
+            fixed = ARTIST_IDS.get(k)
+            rs = lidarr("GET", f"artist/lookup?term={urllib.parse.quote('lidarr:' + fixed if fixed else name)}") or []
+            same = [r for r in rs if r.get("foreignArtistId") == fixed or not fixed and norm(r.get("artistName")) == k]
+            r = pick_artist(name, same, (hints or {}).get(k, {}),
+                            lambda t, n=name: lidarr("GET", f"album/lookup?term={urllib.parse.quote(f'{n} {t}')}") or [])
+            if r:
+                found[k] = r["foreignArtistId"]
+                looked[r["foreignArtistId"]] = r
         except (OSError, ValueError) as e:
             print(f"lookup {name}: {e}")
     return found, looked
@@ -796,7 +854,7 @@ def main():
         sys.exit("missing env: LIDARR_API_KEY")
     if not PEOPLE:
         sys.exit("missing env: PEOPLE")
-    failures, names, top, liked_keys, people, keys_by_tag, labels = [], {}, set(), set(), [], {}, {}
+    failures, names, top, liked_keys, people, keys_by_tag, labels, hints = [], {}, set(), set(), [], {}, {}, {}
     if SLACK_TOKEN and SLACK_CHANNEL:
         failures += fetch_exports(EXPORTS_DIR, PEOPLE, slack_api, download, time.time())
     if LIDARR_SETTINGS and not DRY_RUN:
@@ -804,6 +862,7 @@ def main():
     for p in PEOPLE:
         folder = os.path.join(EXPORTS_DIR, p["name"])
         export = read_export(folder)
+        read_hints(folder, hints)
         plays, liked, followed, lists = export
         n = int(p.get("topN") or 0)
         why = unmonitor_guard(p["name"], export, read_export(os.path.join(EXPORTS_DIR, f".{p['name']}.previous")))
@@ -822,8 +881,9 @@ def main():
             keys_by_tag.setdefault(pid, set()).update(norm(n) for n in mine)
         liked_keys |= {norm(a) for a, _, _ in songs}
         people.append((p, liked, lists, songs))
+    names.pop("", None)  # names without a latin letter or digit would all match each other
     artists = lidarr("GET", "artist")
-    mbid, looked = lookup_mbids(names, artists)
+    mbid, looked = lookup_mbids(names, artists, hints)
     tag_id = tag_id_of(TAG, create=True)
     keep_id = tag_id_of(KEEP_TAG, create=False)
     add, tag, monitor, unmonitor, unmapped = plan(names, top, liked_keys, mbid, artists, tag_id, keep_id)
@@ -1164,6 +1224,40 @@ def self_test():
         assert [k for _, k in state["100"]] == ["11", "12", "13"] and [k for _, k in state["200"]] == ["14", "11"], state
     finally:
         g.update(saved)
+
+    def cand(i, *urls):
+        return {"foreignArtistId": i, "artistName": "Same", "links": [{"url": u} for u in urls]}
+    two = [cand("m1", "https://open.spotify.com/artist/AAA"), cand("m2", "https://open.spotify.com/artist/BBB?si=1")]
+    known = {"Right Album": [{"title": "Right Album", "artist": {"foreignArtistId": "m2"}}],
+             "Loose": [{"title": "Loose Ends", "artist": {"foreignArtistId": "m2"}}]}
+
+    def named(t):
+        return known.get(t, [])
+    assert pick_artist("Same", [], {}, named) is None and pick_artist("Same", two[:1], {}, named) is two[0]
+    assert pick_artist("Same", two, {"spotify": "BBB"}, named) is two[1] and pick_artist("Same", two, {"spotify": "BB"}, named) is two[0]
+    assert pick_artist("Same", two, {"titles": Counter({"Loose": 5, "Right Album": 1})}, named) is two[1]
+    assert pick_artist("Same", two, {"titles": Counter({"Loose": 5})}, named) is two[0]
+    with tempfile.TemporaryDirectory() as d:
+        for fn, data in (("Streaming_History_Audio_2015.json", [{"master_metadata_album_artist_name": "Same",
+                         "master_metadata_track_name": "One", "master_metadata_album_album_name": "Right Album"}, {}]),
+                         ("YourLibrary.json", {"tracks": [{"artist": "SAME", "album": "Right Album", "track": "One"}],
+                                               "artists": [{"name": "Same", "uri": "spotify:artist:BBB"}]})):
+            with open(os.path.join(d, fn), "w") as f:
+                json.dump(data, f)
+        hints = {}
+        read_hints(d, hints)
+        assert hints == {"same": {"spotify": "BBB", "titles": Counter({"Right Album": 2, "One": 1})}}, hints
+    saved = {k: g[k] for k in ("lidarr", "STOP_AT")}
+    try:
+        g["STOP_AT"] = float("inf")
+        g["lidarr"] = lambda m, path, body=None: [cand("m9")] if path.endswith("lidarr%3Am9") else two
+        ARTIST_IDS["same"] = "m9"
+        assert lookup_mbids({"same": "Same"}, [])[0] == {"same": "m9"}
+        del ARTIST_IDS["same"]
+        assert lookup_mbids({"same": "Same"}, [], hints)[0] == {"same": "m2"}
+    finally:
+        g.update(saved)
+        ARTIST_IDS.pop("same", None)
     print("self-test passed")
 
 
