@@ -56,7 +56,7 @@ data" (Account data) in Spotify's privacy settings, unzips the archive into
 posted in that channel in the last 30 days, with metadata `{"event_type":
 "spotify_export", "event_payload": {"person": "<name>", "file_id": "F..."}}` and the
 zip shared in the channel. It takes the newest zip per person once, unpacks only
-`YourLibrary.json` and the streaming history files (after checking size, file count,
+`YourLibrary.json`, the playlists and the streaming history files (after checking size, file count,
 paths and symlinks), and keeps the export it replaces as `<exports>/.<name>.previous`.
 The bot needs `files:read` and `channels:history` (or `groups:history` for a private
 channel) and must be a member of the channel; the exports volume must be writable.
@@ -64,8 +64,14 @@ The job unmonitors nobody in a run where a fetch failed, a person's export is em
 or it holds under half the artists of their `.previous` export; remove
 `.<name>.previous` to accept such an export. The job runs daily and is
 idempotent: it monitors each person's `topN` most played artists, the albums
-holding their liked songs, adds followed artists unmonitored and, with
-`playlist: true`, keeps a "<name> · Liked songs" playlist in Plex. Each artist
+holding their liked and playlist songs, adds followed artists unmonitored and, with
+`playlist: true`, keeps a "<name> · Liked songs" playlist in Plex plus a
+"<name> · <playlist>" one per Spotify playlist, in Spotify's order. It only changes
+playlists with those titles and never deletes one; songs that reach Plex later are
+added in place. A large first run (hundreds of artists) may pass
+`activeDeadlineSeconds` (default 6 hours): the job stops adding at three quarters
+of it, posts the summary and carries on the next day, and Lidarr finds the new
+artists' albums over the following runs. Each artist
 is tagged with the lowercased name of whoever brought it in; artists the job didn't
 add (no `spotify` tag) are never changed. Lidarr root folders named after each person
 (`…/caleb`, `…/tracey`) plus `…/shared` keep a person-tagged artist in its owner's

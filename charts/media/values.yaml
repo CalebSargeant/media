@@ -581,6 +581,10 @@ spotifySync:
   enabled: false
   image: python:3.12.16-slim
   schedule: "30 5 * * *"
+  # Job deadline. A first run with hundreds of artists takes hours; the script stops
+  # adding at three quarters of it so the summary still posts, and the rest carries on
+  # in the next run.
+  activeDeadlineSeconds: 21600
   # Secret, loaded whole as env: LIDARR_API_KEY and, optionally, SLACK_BOT_TOKEN,
   # PLEX_TOKEN and PLEX_TOKEN_<NAME> (a person's own token, so their playlist lands
   # in their Plex account).
@@ -588,7 +592,8 @@ spotifySync:
   # Each person's unzipped Spotify data export lives in <exports>/<name>, put there
   # by hand or taken from a zip the same Slack bot posts in slackChannel (see the
   # README). topN: how many of their most played artists to monitor fully (0 =
-  # none). playlist: keep a "<name> · Liked songs" playlist in Plex.
+  # none). playlist: keep a "<name> · Liked songs" playlist in Plex, plus a
+  # "<name> · <playlist>" one for each of their Spotify playlists.
   people: []
   #  - name: caleb
   #    topN: 20
