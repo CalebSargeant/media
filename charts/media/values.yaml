@@ -598,6 +598,9 @@ spotifySync:
   #  - name: caleb
   #    topN: 20
   #    playlist: false
+  # {artist name: MusicBrainz id} for a name several artists share, when the export
+  # doesn't tell which one it is.
+  artistIds: {}
   # Volume source holding the exports, mounted writable at /exports (the job unpacks
   # exports from Slack there and keeps the one before as .<name>.previous), e.g.
   # hostPath: {path: /mnt/raid/spotify-exports, type: DirectoryOrCreate}

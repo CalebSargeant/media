@@ -71,7 +71,8 @@ playlists with those titles and never deletes one; songs that reach Plex later a
 added in place. A large first run (hundreds of artists) may pass
 `activeDeadlineSeconds` (default 6 hours): the job stops adding at three quarters
 of it, posts the summary and carries on the next day, and Lidarr finds the new
-artists' albums over the following runs. Each artist
+artists' albums over the following runs. When artists share
+a name, the Spotify id or the titles in the export decide; `artistIds` settles one by hand. Each artist
 is tagged with the lowercased name of whoever brought it in; artists the job didn't
 add (no `spotify` tag) are never changed. Lidarr root folders named after each person
 (`…/caleb`, `…/tracey`) plus `…/shared` keep a person-tagged artist in its owner's
