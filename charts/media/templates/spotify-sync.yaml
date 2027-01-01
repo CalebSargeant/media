@@ -51,7 +51,6 @@ spec:
                   name: script
                 - mountPath: /exports
                   name: exports
-                  readOnly: true
           {{- include "media.placement" $app | nindent 10 }}
           restartPolicy: Never
           volumes:

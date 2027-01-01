@@ -51,7 +51,18 @@ The chart creates no Secrets. Point it at ones you manage:
 
 spotifySync works with free Spotify accounts. Each person requests "Download your
 data" (Account data) in Spotify's privacy settings, unzips the archive into
-`<exports>/<name>`, and exports again every few months. The job runs daily and is
+`<exports>/<name>`, and exports again every few months. With `SLACK_BOT_TOKEN` and
+`slackChannel` set, the job can also take the zip from Slack: a message the same bot
+posted in that channel in the last 30 days, with metadata `{"event_type":
+"spotify_export", "event_payload": {"person": "<name>", "file_id": "F..."}}` and the
+zip shared in the channel. It takes the newest zip per person once, unpacks only
+`YourLibrary.json` and the streaming history files (after checking size, file count,
+paths and symlinks), and keeps the export it replaces as `<exports>/.<name>.previous`.
+The bot needs `files:read` and `channels:history` (or `groups:history` for a private
+channel) and must be a member of the channel; the exports volume must be writable.
+The job unmonitors nobody in a run where a fetch failed, a person's export is empty,
+or it holds under half the artists of their `.previous` export; remove
+`.<name>.previous` to accept such an export. The job runs daily and is
 idempotent: it monitors each person's `topN` most played artists, the albums
 holding their liked songs, adds followed artists unmonitored and, with
 `playlist: true`, keeps a "<name> · Liked songs" playlist in Plex. Each artist
