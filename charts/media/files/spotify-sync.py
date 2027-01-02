@@ -470,11 +470,32 @@ def apply_albums(monitor, switch_on, size=50):
     except (OSError, ValueError) as e:
         return [f"switch on {len(switch_on)} artists for their albums: {e}"]
     failures = []
+
+    def switch(ids):
+        """Monitors ids and returns the ones Lidarr still has.
+
+        A refresh can drop an album after it was listed, and one dropped id fails the whole batch.
+        """
+        try:
+            lidarr("PUT", "album/monitor", {"albumIds": ids, "monitored": True})
+            return ids
+        except urllib.error.HTTPError as e:
+            if e.code != 500:
+                raise
+            if len(ids) == 1:
+                print(f"album {ids[0]} is gone from Lidarr; the next run looks again")
+                return []
+            half = len(ids) // 2
+            return switch(ids[:half]) + switch(ids[half:])
+
     for i in range(0, len(monitor), size):
         ids = [x["id"] for x in monitor[i:i + size]]
         try:
-            lidarr("PUT", "album/monitor", {"albumIds": ids, "monitored": True})
-            lidarr("POST", "command", {"name": "AlbumSearch", "albumIds": ids})
+            listed, ids = ids, switch(ids)
+            if not ids and len(listed) > 1:
+                failures.append(f"monitor {len(listed)} albums: Lidarr refused every one")
+            if ids:
+                lidarr("POST", "command", {"name": "AlbumSearch", "albumIds": ids})
         except (OSError, ValueError) as e:
             failures.append(f"monitor {len(ids)} albums: {e}")
     return failures
@@ -1175,6 +1196,19 @@ def self_test():
         failures = apply_albums([{"id": i} for i in range(120)], [{"id": 1}])
         assert failures == ["monitor 50 albums: The read operation timed out"], failures  # one batch fails, the rest go on
         assert [len(b["albumIds"]) for _, p, b in calls if p == "command"] == [50, 50, 20], calls
+        calls.clear()
+        gone = {3}
+
+        def stale_lidarr(method, path, body=None):
+            calls.append((method, path, body))
+            if path == "album/monitor" and gone & set(body["albumIds"]):
+                raise urllib.error.HTTPError(path, 500, "Internal Server Error", None, None)
+        g["lidarr"] = stale_lidarr
+        assert apply_albums([{"id": i} for i in range(10)], []) == []  # a dropped album doesn't stop the others
+        assert [b["albumIds"] for _, p, b in calls if p == "command"] == [[0, 1, 2, 4, 5, 6, 7, 8, 9]], calls
+        gone = set(range(10))
+        assert apply_albums([{"id": i} for i in range(10)], []) == ["monitor 10 albums: Lidarr refused every one"]
+        g["lidarr"] = fake_lidarr
         calls.clear()
         add = [("m1", "One", False), ("m2", "Two", False), ("m3", "Three", True)]
         failures = apply_artists(add, [], [], [], 7, {}, {}, {"m1": {"foreignArtistId": "m1"}})
